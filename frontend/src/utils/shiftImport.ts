@@ -15,7 +15,7 @@ export type ShiftImportAbsenceRow = {
   start_date: string;
   end_date: string;
   person: string;
-  absence_type: "Malattia";
+  absence_type: "Malattia" | "Ferie";
 };
 
 export type ShiftImportParseResult = {
@@ -85,9 +85,8 @@ const canonicalDate = (value: string) => {
   return parseDateInputIt(value);
 };
 
-const canonicalAbsenceType = (value: string): "Malattia" | null => (
-  normalize(value) === normalize("Malattia") ? "Malattia" : null
-);
+const canonicalAbsenceType = (value: string) =>
+  (["Malattia", "Ferie"] as const).find((type) => normalize(type) === normalize(value));
 
 export const parseShiftImportCsv = (text: string): ShiftImportParseResult => {
   const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/);
@@ -153,7 +152,7 @@ export const parseShiftImportCsv = (text: string): ShiftImportParseResult => {
       if (!absentPerson || !parsedStartDate || !parsedEndDate || !parsedAbsenceType || parsedStartDate > parsedEndDate) return;
       const absenceKey = `${normalizeImportName(absentPerson)}|${parsedStartDate}|${parsedEndDate}|${parsedAbsenceType}`;
       if (absenceKeys.has(absenceKey)) {
-        errors.push(`Riga ${lineNumber}: la malattia di ${absentPerson} è presente due volte`);
+        errors.push(`Riga ${lineNumber}: l'assenza di ${absentPerson} è presente due volte`);
         return;
       }
       absenceKeys.add(absenceKey);

@@ -599,6 +599,62 @@ def test_month_import_adds_sickness_and_is_idempotent(api, users):
     assert api.get("/api/shifts", params={"date_str": "2034-10-02"}).json() == []
 
 
+def test_imported_vacations_count_once_and_appear_in_admin_month(api, users, monkeypatch):
+    monkeypatch.setattr(server, "today_italy", lambda: date(2034, 9, 1))
+    user = by_role(users, "Autista")[1]
+    uid = user["id"]
+    assert api.put(f"/api/leave-balances/{uid}", json={
+        "initial_balance": 20, "balance_date": "2034-09-01",
+    }).status_code == 200
+    manual = api.post("/api/leaves", json={
+        "user_id": uid, "start_date": "2034-09-29", "end_date": "2034-10-03", "reason": "Riservato",
+    })
+    assert manual.status_code == 200, manual.text
+    assert api.patch(f"/api/leaves/{manual.json()['id']}?action=approve").status_code == 200
+    assert api.post("/api/leaves", json={
+        "user_id": uid, "start_date": "2034-10-10", "end_date": "2034-10-11",
+    }).status_code == 200  # Pending: not shown or charged.
+    absence = {"user_id": uid, "start_date": "2034-10-02", "end_date": "2034-10-05", "absence_type": "Ferie"}
+    for _ in range(2):
+        response = api.post("/api/shifts/import", json={"absences": [absence]})
+        assert response.status_code == 200, response.text
+    leaves = api.get("/api/leaves", params={"user_id": uid}).json()
+    assert len(leaves) == 3
+    monkeypatch.setattr(server, "today_italy", lambda: date(2034, 10, 2))
+    balance = api.get(f"/api/stats/{uid}").json()["leave_balance"]
+    assert (balance["used"], balance["scheduled"], balance["remaining"]) == (4, 3, 18.5)
+    endpoint = "/api/leave-overview?month=2034-10"
+    assert api.get(endpoint).json() == [{
+        "id": uid, "name": user["name"], "role": "Autista",
+        "periods": [{"start_date": "2034-10-01", "end_date": "2034-10-05"}],
+    }]
+    assert api.get(endpoint, headers=login_headers(api, user, "1102")).status_code == 403
+    assert api.get("/api/leave-overview?month=2034-13").status_code == 400
+
+
+def test_month_replacement_preserves_vacations_unless_explicit(api, users):
+    driver, vacationer = by_role(users, "Autista")[:2]
+    uid = vacationer["id"]
+    manual = api.post("/api/leaves", json={"user_id": uid, "start_date": "2070-10-03", "end_date": "2070-10-03"})
+    assert manual.status_code == 200, manual.text
+    assert api.patch(f"/api/leaves/{manual.json()['id']}?action=approve").status_code == 200
+    absences = [{
+        "user_id": uid, "start_date": "2070-10-02", "end_date": "2070-10-02", "absence_type": "Ferie",
+    }]
+    assert api.post("/api/shifts/import", json={"absences": absences, "replace_month": True}).status_code == 422
+    assert api.post("/api/shifts/import", json={"absences": absences}).status_code == 200
+    team = {"date": "2070-10-02", "shift_type": "Mattina", "user_ids": [
+        driver["id"], by_role(users, "Capoturno")[0]["id"], by_role(users, "Soccorritore")[0]["id"],
+    ]}
+    payload = {"teams": [team], "replace_month": True}
+    assert api.post("/api/shifts/import", json=payload).status_code == 200
+    assert len(api.get("/api/leaves", params={"user_id": uid}).json()) == 2
+    team["user_ids"][0] = uid
+    assert api.post("/api/shifts/import", json=payload).status_code == 409
+    assert api.post("/api/shifts/import", json={**payload, "replace_imported_vacations": True}).status_code == 200
+    assert [row["id"] for row in api.get("/api/leaves", params={"user_id": uid}).json()] == [manual.json()["id"]]
+
+
 def test_month_generation_has_three_people_and_rest(api, users):
     response = api.post(
         "/api/shifts/generate",

@@ -23,7 +23,7 @@ import unicodedata
 from contextlib import asynccontextmanager
 from zoneinfo import ZoneInfo
 
-from leave_balance import calculate_leave_balance
+from leave_balance import calculate_leave_balance, merge_date_ranges
 from transport_rates import (
     TRANSPORT_RATES,
     TRANSPORT_RATES_BY_NAME,
@@ -184,7 +184,7 @@ class ShiftImportAbsence(BaseModel):
     user_id: str
     start_date: str
     end_date: str
-    absence_type: Literal["Malattia"] = "Malattia"
+    absence_type: Literal["Malattia", "Ferie"] = "Malattia"
 
     @field_validator("start_date", "end_date")
     @classmethod
@@ -202,11 +202,16 @@ class ShiftImportRequest(BaseModel):
     teams: List[ShiftTeamUpsert] = Field(default_factory=list, max_length=500)
     absences: List[ShiftImportAbsence] = Field(default_factory=list, max_length=200)
     replace_month: bool = False
+    replace_imported_vacations: bool = False
 
     @model_validator(mode="after")
     def validate_content(self):
         if not self.teams and not self.absences:
             raise ValueError("L'importazione non contiene turni o assenze")
+        if self.replace_month and not self.teams:
+            raise ValueError("Un file di sole assenze non può sostituire i turni del mese")
+        if self.replace_imported_vacations and not self.replace_month:
+            raise ValueError("Per sostituire le ferie importate attiva la sostituzione del mese")
         return self
 
 
@@ -1371,17 +1376,17 @@ async def import_shift_teams(
     for absence in payload.absences:
         user = users_by_id[absence.user_id]
         if user.get("role") not in OPERATIONAL_ROLES:
-            raise HTTPException(400, "I volontari non possono essere inseriti in Malattia")
+            raise HTTPException(400, "Non puoi importare assenze per i volontari")
         key = (absence.user_id, absence.start_date, absence.end_date, absence.absence_type)
         if key in absence_keys:
-            raise HTTPException(400, f"La Malattia di {user['name']} è presente due volte nel file")
+            raise HTTPException(400, f"L'assenza di {user['name']} è presente due volte nel file")
         if any(
             existing.user_id == absence.user_id
             and existing.start_date <= absence.end_date
             and existing.end_date >= absence.start_date
             for existing, _ in prepared_absences
         ):
-            raise HTTPException(400, f"Le righe di Malattia di {user['name']} si sovrappongono")
+            raise HTTPException(400, f"Le righe di assenza di {user['name']} si sovrappongono")
         absence_keys.add(key)
         prepared_absences.append((absence, user))
 
@@ -1415,29 +1420,26 @@ async def import_shift_teams(
     approved_leaves = await db.leaves.find(
         {"status": "approved", "user_id": {"$in": referenced_user_ids}},
         {"_id": 0},
-    ).to_list(5000)
-    if payload.replace_month:
-        approved_leaves = [
-            leave for leave in approved_leaves
-            if not (
-                leave.get("source") == "shift_import"
-                and leave.get("import_month") == month_prefix
-                and leave.get("absence_type") == "Malattia"
-            )
-        ]
-    else:
-        approved_leaves = [
-            leave for leave in approved_leaves
-            if not (
-                leave.get("source") == "shift_import"
-                and (
+    ).to_list(None)
+    replaced_absence_types = (
+        ["Malattia", "Ferie"] if payload.replace_imported_vacations else ["Malattia"]
+    ) if payload.replace_month else []
+    approved_leaves = [
+        leave for leave in approved_leaves
+        if not (
+            leave.get("source") == "shift_import"
+            and leave.get("import_month") == month_prefix
+            and (
+                leave.get("absence_type") in replaced_absence_types
+                or (
                     leave.get("user_id"),
                     leave.get("start_date"),
                     leave.get("end_date"),
                     leave.get("absence_type"),
                 ) in absence_keys
             )
-        ]
+        )
+    ]
 
     imported_absences = [
         {
@@ -1478,13 +1480,14 @@ async def import_shift_teams(
         ]
         if conflicting_shifts:
             validation_errors.append(
-                f"{absence['user_name']} ha {len(conflicting_shifts)} turni nel periodo di malattia"
+                f"{absence['user_name']} ha {len(conflicting_shifts)} turni nel periodo di {absence['absence_type'].casefold()}"
             )
         overlapping_leave = next((
             leave for leave in approved_leaves
             if leave.get("user_id") == absence["user_id"]
             and leave.get("start_date", "") <= absence["end_date"]
             and leave.get("end_date", "") >= absence["start_date"]
+            and not (absence["absence_type"] == leave.get("absence_type", "Ferie") == "Ferie")
         ), None)
         if overlapping_leave:
             validation_errors.append(
@@ -1541,7 +1544,7 @@ async def import_shift_teams(
         await db.leaves.delete_many({
             "source": "shift_import",
             "import_month": month_prefix,
-            "absence_type": "Malattia",
+            "absence_type": {"$in": replaced_absence_types},
         })
 
     for team, selected_by_role in prepared_teams:
@@ -1622,14 +1625,15 @@ async def import_shift_teams(
             "status": "pending",
         })
 
-    all_users = await db.users.find({}, {"_id": 0, "id": 1}).to_list(500)
-    month_name = MONTH_NAMES_IT[month]
-    await create_notifications(
-        [user["id"] for user in all_users],
-        "Turni aggiornati",
-        f"Sono stati pubblicati i turni di {month_name} {year}. Apri il calendario per consultarli.",
-        "shift",
-    )
+    if payload.teams:
+        all_users = await db.users.find({}, {"_id": 0, "id": 1}).to_list(500)
+        month_name = MONTH_NAMES_IT[month]
+        await create_notifications(
+            [user["id"] for user in all_users],
+            "Turni aggiornati",
+            f"Sono stati pubblicati i turni di {month_name} {year}. Apri il calendario per consultarli.",
+            "shift",
+        )
     return {
         "month": month_prefix,
         "teams": len(payload.teams),
@@ -2176,6 +2180,37 @@ async def list_leaves(
         query["status"] = status
     leaves = await db.leaves.find(query, {"_id": 0}).sort("created_at", -1).to_list(500)
     return [LeaveRequest(**lv) for lv in leaves]
+
+
+@api_router.get("/leave-overview")
+async def leave_overview(month: str, _: dict = Depends(require_admin)):
+    year, month_number = map(int, validate_month_string(month).split("-"))
+    first = date(year, month_number, 1)
+    last = date(year, month_number, cal_mod.monthrange(year, month_number)[1])
+    members = await db.users.find(
+        {"role": {"$in": list(OPERATIONAL_ROLES)}},
+        {"_id": 0, "id": 1, "name": 1, "role": 1},
+    ).to_list(None)
+    member_ranges = defaultdict(list)
+    async for leave in db.leaves.find({
+        "status": "approved",
+        "user_id": {"$in": [member["id"] for member in members]},
+        "$or": [{"absence_type": "Ferie"}, {"absence_type": {"$exists": False}}],
+        "start_date": {"$lte": last.isoformat()},
+        "end_date": {"$gte": first.isoformat()},
+    }, {"_id": 0, "user_id": 1, "start_date": 1, "end_date": 1}):
+        member_ranges[leave["user_id"]].append((
+            max(first, date.fromisoformat(leave["start_date"])),
+            min(last, date.fromisoformat(leave["end_date"])),
+        ))
+    return [
+        {**member, "periods": [
+            {"start_date": start.isoformat(), "end_date": end.isoformat()}
+            for start, end in merge_date_ranges(member_ranges[member["id"]])
+        ]}
+        for member in sorted(members, key=lambda member: member["name"].casefold())
+        if member["id"] in member_ranges
+    ]
 
 
 @api_router.get("/calendar-absences", response_model=List[CalendarAbsence])

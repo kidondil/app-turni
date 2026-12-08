@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { View, Text, StyleSheet, ScrollView, TouchableOpacity, TextInput, Alert, KeyboardAvoidingView, Platform, Modal } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useLocalSearchParams, useRouter } from "expo-router";
@@ -22,6 +22,12 @@ export default function LeaveNewScreen() {
   const [userPickerOpen, setUserPickerOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [calendarOpen, setCalendarOpen] = useState(false);
+  const loadAssignedDays = useCallback(async (month: string) => {
+    const shifts = await apiRequest<{ date: string }[]>(
+      `/api/shifts?month=${month}&user_id=${encodeURIComponent(selectedUserId)}`,
+    );
+    return new Set(shifts.map((shift) => shift.date));
+  }, [selectedUserId]);
 
   useEffect(() => {
     if (currentUser && !selectedUserId) setSelectedUserId(currentUser.id);
@@ -176,7 +182,9 @@ export default function LeaveNewScreen() {
       </KeyboardAvoidingView>
 
       <DateRangeCalendar
+        key={`${selectedUserId}-${calendarOpen}`}
         visible={calendarOpen}
+        loadAssignedDays={absenceType === "Ferie" && selectedUserId ? loadAssignedDays : undefined}
         startDate={parseDateInputIt(startDate) || ""}
         endDate={parseDateInputIt(endDate) || ""}
         onChange={(startIso, endIso) => {

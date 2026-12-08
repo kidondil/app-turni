@@ -17,10 +17,16 @@ type Props = {
   endDate: string;
   onChange: (startDate: string, endDate: string) => void;
   onClose: () => void;
+  loadAssignedDays?: (month: string) => Promise<ReadonlySet<string>>;
 };
 
-export function DateRangeCalendar({ visible, startDate, endDate, onChange, onClose }: Props) {
+export function DateRangeCalendar({ visible, startDate, endDate, onChange, onClose, loadAssignedDays }: Props) {
   const [visibleMonth, setVisibleMonth] = useState(() => dateFromIso(startDate) || new Date());
+  const [availability, setAvailability] = useState<{
+    month: string;
+    load: NonNullable<Props["loadAssignedDays"]>;
+    days: ReadonlySet<string> | null;
+  }>();
 
   useEffect(() => {
     if (visible) setVisibleMonth(dateFromIso(startDate) || new Date());
@@ -28,6 +34,17 @@ export function DateRangeCalendar({ visible, startDate, endDate, onChange, onClo
 
   const year = visibleMonth.getFullYear();
   const monthIndex = visibleMonth.getMonth();
+  const monthKey = isoDateFromParts(year, monthIndex, 1).slice(0, 7);
+  const monthAvailability = availability?.month === monthKey && availability.load === loadAssignedDays ? availability : undefined;
+  useEffect(() => {
+    if (!visible || !loadAssignedDays) return;
+    let active = true;
+    loadAssignedDays(monthKey).then(
+      (days) => { if (active) setAvailability({ month: monthKey, load: loadAssignedDays, days }); },
+      () => { if (active) setAvailability({ month: monthKey, load: loadAssignedDays, days: null }); },
+    );
+    return () => { active = false; };
+  }, [visible, monthKey, loadAssignedDays]);
   const days = useMemo(() => {
     const firstWeekdayMondayFirst = (new Date(year, monthIndex, 1).getDay() + 6) % 7;
     const daysInMonth = new Date(year, monthIndex + 1, 0).getDate();
@@ -84,6 +101,15 @@ export function DateRangeCalendar({ visible, startDate, endDate, onChange, onClo
             </TouchableOpacity>
           </View>
 
+          {loadAssignedDays && (
+            <View style={styles.legend}>
+              <Text style={[styles.legendLabel, styles.assigned]}>Turno assegnato</Text>
+              <Text style={[styles.legendLabel, styles.unassigned]}>Nessun turno in app</Text>
+              {!monthAvailability && <Text style={styles.subtitle}>Caricamento turni…</Text>}
+              {monthAvailability?.days === null && <Text style={styles.subtitle}>Turni non disponibili. Riapri il calendario per riprovare.</Text>}
+            </View>
+          )}
+
           <View style={styles.weekRow}>
             {weekdaysShortIt.map((weekday, index) => (
               <View key={`${weekday}-${index}`} style={styles.weekCell}>
@@ -99,10 +125,14 @@ export function DateRangeCalendar({ visible, startDate, endDate, onChange, onClo
               const isStart = isoDate === startDate;
               const isEnd = isoDate === endDate;
               const inRange = !!startDate && !!endDate && isoDate > startDate && isoDate < endDate;
+              const assigned = monthAvailability?.days?.has(isoDate);
               return (
                 <View key={isoDate} style={[styles.dayCell, inRange && styles.dayCellInRange]}>
                   <TouchableOpacity
-                    style={[styles.dayButton, (isStart || isEnd) && styles.dayButtonSelected]}
+                    style={[styles.dayButton, assigned === true && styles.assigned, assigned === false && styles.unassigned,
+                      (isStart || isEnd) && styles.dayButtonSelected]}
+                    accessibilityLabel={`${formatIsoDateIt(isoDate)}${assigned === undefined ? "" : assigned ? ", turno assegnato" : ", nessun turno in app"}`}
+                    accessibilityState={{ selected: isStart || isEnd || inRange }}
                     onPress={() => selectDay(day)}
                     testID={`calendar-day-${isoDate}`}
                   >
@@ -146,6 +176,10 @@ const styles = StyleSheet.create({
   weekCell: { width: "14.2857%", alignItems: "center", paddingVertical: 5 },
   weekText: { fontSize: 11, fontWeight: "700", color: colors.textMuted },
   daysGrid: { flexDirection: "row", flexWrap: "wrap" },
+  legend: { flexDirection: "row", flexWrap: "wrap", gap: 6, marginBottom: 8 },
+  legendLabel: { color: "#222B35", paddingHorizontal: 8, paddingVertical: 4, borderRadius: 8, fontSize: 11 },
+  assigned: { backgroundColor: "#FECACA" },
+  unassigned: { backgroundColor: "#DCFCE7" },
   dayCell: { width: "14.2857%", height: 42, alignItems: "center", justifyContent: "center" },
   dayCellInRange: { backgroundColor: "#FEF9C3" },
   dayButton: { width: 36, height: 36, borderRadius: 18, alignItems: "center", justifyContent: "center" },

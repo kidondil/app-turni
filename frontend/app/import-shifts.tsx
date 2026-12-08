@@ -44,7 +44,7 @@ type ImportAbsence = {
   user_id: string;
   start_date: string;
   end_date: string;
-  absence_type: "Malattia";
+  absence_type: ShiftImportAbsenceRow["absence_type"];
 };
 
 const TEMPLATE = [
@@ -54,6 +54,7 @@ const TEMPLATE = [
   "01/09/2026;;Trasporti;Cognome Nome;Cognome Nome;Cognome Nome;;",
   "01/09/2026;;Notte;Cognome Nome;Cognome Nome;Cognome Nome;;",
   "01/09/2026;30/09/2026;;;;;Cagnin Giorgia;Malattia",
+  "03/09/2026;06/09/2026;;;;;Cognome Nome;Ferie",
 ].join("\r\n");
 
 const roleFields: { field: "autista" | "capoturno" | "soccorritore"; role: ImportRole }[] = [
@@ -68,6 +69,7 @@ export default function ImportShiftsScreen() {
   const [fileName, setFileName] = useState("");
   const [csvText, setCsvText] = useState("");
   const [replaceMonth, setReplaceMonth] = useState(false);
+  const [replaceVacations, setReplaceVacations] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   const parsed = useMemo(() => parseShiftImportCsv(csvText), [csvText]);
@@ -103,7 +105,7 @@ export default function ImportShiftsScreen() {
       if (!user) {
         errors.push(`Riga ${absence.line}: “${absence.person}” non è presente nell'app`);
       } else if (user.role === "Volontario") {
-        errors.push(`Riga ${absence.line}: un volontario non può essere inserito in Malattia`);
+        errors.push(`Riga ${absence.line}: non puoi importare assenze per un volontario`);
       } else {
         absences.push({
           user_id: user.id,
@@ -163,6 +165,8 @@ export default function ImportShiftsScreen() {
       const file = input.files?.[0];
       if (!file) return;
       setFileName(file.name);
+      setReplaceMonth(false);
+      setReplaceVacations(false);
       setCsvText(await file.text());
     };
     input.click();
@@ -189,11 +193,12 @@ export default function ImportShiftsScreen() {
           teams: validation.teams,
           absences: validation.absences,
           replace_month: replaceMonth,
+          replace_imported_vacations: replaceMonth && replaceVacations,
         }),
       });
       Alert.alert(
         "Importazione completata",
-        `${result.teams} squadre, ${result.assignments} assegnazioni e ${result.absences} malattie sono state salvate.`,
+        `${result.teams} squadre, ${result.assignments} assegnazioni e ${result.absences} assenze importate.`,
         [{ text: "Apri calendario", onPress: () => router.replace("/(tabs)/calendar") }],
       );
     } catch (error) {
@@ -208,8 +213,8 @@ export default function ImportShiftsScreen() {
     Alert.alert(
       replaceMonth ? `Sostituire ${monthLabel}?` : `Aggiornare ${monthLabel}?`,
       replaceMonth
-        ? "I turni e le malattie importate in precedenza per il mese verranno sostituiti dal file. Le assenze inserite manualmente e gli utenti non vengono cancellati."
-        : "Saranno aggiornati soltanto i turni e le malattie presenti nel file; gli altri resteranno invariati.",
+        ? `I turni e le malattie importate per il mese verranno sostituiti dal file.${replaceVacations ? " Anche tutte le ferie importate per il mese saranno sostituite." : " Le ferie già importate saranno conservate."} Le assenze registrate nell’app non verranno cancellate.`
+        : "Saranno aggiornati soltanto i turni e le assenze presenti nel file; gli altri resteranno invariati.",
       [
         { text: "Annulla", style: "cancel" },
         { text: replaceMonth ? "Sostituisci mese" : "Importa", style: replaceMonth ? "destructive" : "default", onPress: submit },
@@ -232,7 +237,7 @@ export default function ImportShiftsScreen() {
           <Ionicons name="document-text-outline" size={24} color={colors.textPrimary} />
           <View style={{ flex: 1 }}>
             <Text style={styles.infoTitle}>Un file, tutto il mese</Text>
-            <Text style={styles.infoText}>Carica un CSV con le squadre e, se necessario, le righe di Malattia. Prima di salvare vedrai l’anteprima e gli eventuali errori.</Text>
+            <Text style={styles.infoText}>Carica un CSV con squadre e righe di Ferie o Malattia. Puoi anche caricare solo le assenze, senza sostituire i turni.</Text>
           </View>
         </View>
 
@@ -267,7 +272,7 @@ export default function ImportShiftsScreen() {
                 <Ionicons name="checkmark-circle" size={22} color="#047857" />
                 <View style={{ flex: 1 }}>
                   <Text style={styles.successTitle}>File valido: {monthLabel}</Text>
-                  <Text style={styles.successText}>{parsed.rows.length} squadre · {parsed.rows.length * 3} assegnazioni · {parsed.absences.length} malattie</Text>
+                  <Text style={styles.successText}>{parsed.rows.length} squadre · {parsed.rows.length * 3} assegnazioni · {parsed.absences.length} assenze</Text>
                 </View>
               </View>
             )}
@@ -290,12 +295,16 @@ export default function ImportShiftsScreen() {
                 <Text style={styles.modeText}>
                   {replaceMonth
                     ? "Turni e malattie importate del mese saranno sostituiti dal file."
-                    : "Aggiorna solo squadre e malattie presenti nel file."}
+                    : "Aggiorna solo squadre e assenze presenti nel file."}
                 </Text>
               </View>
               <Switch
                 value={replaceMonth}
-                onValueChange={setReplaceMonth}
+                disabled={parsed.rows.length === 0}
+                onValueChange={(value) => {
+                  setReplaceMonth(value);
+                  if (!value) setReplaceVacations(false);
+                }}
                 trackColor={{ false: colors.borderStrong, true: colors.primaryDark }}
                 thumbColor={colors.surface}
               />
@@ -321,13 +330,28 @@ export default function ImportShiftsScreen() {
               </View>
             ))}
 
+            {replaceMonth && (
+              <TouchableOpacity
+                accessibilityRole="checkbox"
+                accessibilityState={{ checked: replaceVacations }}
+                onPress={() => setReplaceVacations((value) => !value)}
+                style={styles.infoCard}
+              >
+                <Ionicons name={replaceVacations ? "checkbox-outline" : "square-outline"} size={24} color={colors.textPrimary} />
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.infoTitle}>Sostituisci anche le ferie già importate</Text>
+                  <Text style={styles.infoText}>Attivalo solo se il CSV contiene tutte le ferie corrette del mese. Le richieste dell’app restano intatte.</Text>
+                </View>
+              </TouchableOpacity>
+            )}
+
             {parsed.absences.length > 0 && (
               <View style={styles.dayCard}>
-                <Text style={styles.dayTitle}>Malattie</Text>
+                <Text style={styles.dayTitle}>Assenze da importare</Text>
                 {parsed.absences.map((absence: ShiftImportAbsenceRow) => (
                   <View key={`${absence.person}-${absence.start_date}-${absence.end_date}`} style={styles.previewRow}>
                     <View style={[styles.shiftBadge, { backgroundColor: "#EDE9FE", borderColor: "#A78BFA" }]}>
-                      <Text style={[styles.shiftBadgeText, { color: "#5B21B6" }]}>Malattia</Text>
+                      <Text style={[styles.shiftBadgeText, { color: "#5B21B6" }]}>{absence.absence_type}</Text>
                     </View>
                     <Text style={styles.previewNames}>
                       {absence.person} · {formatIsoDateIt(absence.start_date)}–{formatIsoDateIt(absence.end_date)}
