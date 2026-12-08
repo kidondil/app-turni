@@ -119,6 +119,16 @@ export default function LeavesScreen() {
         </TouchableOpacity>
       </View>
 
+      {currentUser.is_admin && (
+        <TouchableOpacity
+          style={{ ...styles.newBtn, alignSelf: "flex-start", marginHorizontal: 16, marginBottom: 12 }}
+          onPress={() => router.push("/admin-leave-overview")}
+          testID="leave-overview"
+        >
+          <Ionicons name="calendar-outline" size={18} color={colors.primaryFg} />
+          <Text style={styles.newBtnText}>Verifica ferie</Text>
+        </TouchableOpacity>
+      )}
       <View style={styles.tabBar}>
         <TouchableOpacity
           style={[styles.tab, tab === "mine" && styles.tabActive]}

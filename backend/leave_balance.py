@@ -13,6 +13,19 @@ def _inclusive_days(start: date, end: date) -> int:
     return max(0, (end - start).days + 1)
 
 
+def merge_date_ranges(ranges: Iterable[tuple[date, date]]) -> list[tuple[date, date]]:
+    """Union of inclusive calendar intervals, including adjacent periods."""
+    merged: list[tuple[date, date]] = []
+    for start, end in sorted(ranges):
+        if end < start:
+            continue
+        if merged and (start - merged[-1][1]).days <= 1:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    return merged
+
+
 def calculate_leave_balance(
     user: dict,
     leaves: Iterable[dict],
@@ -34,15 +47,12 @@ def calculate_leave_balance(
     scheduled = 0
     tomorrow = as_of + timedelta(days=1)
 
-    for leave in leaves:
-        if leave.get("status") != "approved":
-            continue
-        if leave.get("absence_type", "Ferie") != "Ferie":
-            continue
-        start = max(reference, date.fromisoformat(leave["start_date"]))
-        end = date.fromisoformat(leave["end_date"])
-        if end < start:
-            continue
+    ranges = merge_date_ranges(
+        (max(reference, date.fromisoformat(leave["start_date"])), date.fromisoformat(leave["end_date"]))
+        for leave in leaves
+        if leave.get("status") == "approved" and leave.get("absence_type", "Ferie") == "Ferie"
+    )
+    for start, end in ranges:
         used += _inclusive_days(start, min(end, as_of)) if start <= as_of else 0
         future_start = max(start, tomorrow)
         if future_start <= end:

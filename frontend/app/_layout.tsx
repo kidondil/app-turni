@@ -19,6 +19,7 @@ export default function RootLayout() {
           <Stack.Screen name="admin-users" />
           <Stack.Screen name="admin-settings" />
           <Stack.Screen name="admin-leave-balances" />
+          <Stack.Screen name="admin-leave-overview" />
           <Stack.Screen name="notifications" />
           <Stack.Screen name="transport-rates" />
           <Stack.Screen name="generate-shifts" />
