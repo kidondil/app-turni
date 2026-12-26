@@ -2,6 +2,7 @@
   "expo": {
     "name": "LAPS Turni",
     "slug": "laps-turni",
+    "owner": "kidondil",
     "version": "1.8.1",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
@@ -12,6 +13,7 @@
       "supportsTablet": true
     },
     "android": {
+      "package": "it.laps.turni",
       "adaptiveIcon": {
         "foregroundImage": "./assets/images/adaptive-icon.png",
         "backgroundColor": "#000"
@@ -22,6 +24,13 @@
       "bundler": "metro",
       "output": "static",
       "favicon": "./public/icons/icon-192.png"
+    },
+    "runtimeVersion": {
+      "policy": "fingerprint"
+    },
+    "updates": {
+      "checkAutomatically": "ON_LOAD",
+      "fallbackToCacheTimeout": 0
     },
     "plugins": [
       "expo-router",

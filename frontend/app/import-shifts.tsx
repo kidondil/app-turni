@@ -25,6 +25,7 @@ import {
   ShiftImportRow,
 } from "@/src/utils/shiftImport";
 import { canCoverRole } from "@/src/utils/roles";
+import { pickNativeShiftCsv } from "@/src/utils/pickNativeShiftCsv";
 
 type ImportTeam = {
   date: string;
@@ -71,6 +72,7 @@ export default function ImportShiftsScreen() {
   const [replaceMonth, setReplaceMonth] = useState(false);
   const [replaceVacations, setReplaceVacations] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [picking, setPicking] = useState(false);
 
   const parsed = useMemo(() => parseShiftImportCsv(csvText), [csvText]);
   const validation = useMemo(() => {
@@ -155,7 +157,27 @@ export default function ImportShiftsScreen() {
     );
   }
 
-  const chooseFile = () => {
+  const loadFile = (name: string, text: string) => {
+    setFileName(name);
+    setReplaceMonth(false);
+    setReplaceVacations(false);
+    setCsvText(text);
+  };
+
+  const chooseFile = async () => {
+    if (picking || submitting) return;
+    if (Platform.OS === "android") {
+      setPicking(true);
+      try {
+        const file = await pickNativeShiftCsv();
+        if (file) loadFile(file.name, file.text);
+      } catch (error) {
+        Alert.alert("Impossibile aprire il CSV", apiErrorMessage(error));
+      } finally {
+        setPicking(false);
+      }
+      return;
+    }
     if (Platform.OS !== "web" || typeof document === "undefined") {
       Alert.alert("Disponibile sul sito", "Per importare il CSV apri l’app dal browser.");
       return;
@@ -166,10 +188,11 @@ export default function ImportShiftsScreen() {
     input.onchange = async () => {
       const file = input.files?.[0];
       if (!file) return;
-      setFileName(file.name);
-      setReplaceMonth(false);
-      setReplaceVacations(false);
-      setCsvText(await file.text());
+      try {
+        loadFile(file.name, await file.text());
+      } catch (error) {
+        Alert.alert("Impossibile aprire il CSV", apiErrorMessage(error));
+      }
     };
     input.click();
   };
@@ -212,7 +235,7 @@ export default function ImportShiftsScreen() {
   };
 
   const confirmImport = () => {
-    if (validation.errors.length > 0 || (validation.teams.length === 0 && validation.absences.length === 0)) return;
+    if (picking || submitting || validation.errors.length > 0 || (validation.teams.length === 0 && validation.absences.length === 0)) return;
     const roleWarning = validation.secondary.length
       ? `\n\nRuoli diversi da quelli principali:\n${validation.secondary.join("\n")}\n\nConfermi anche queste assegnazioni?` : "";
     Alert.alert(
@@ -246,14 +269,14 @@ export default function ImportShiftsScreen() {
           </View>
         </View>
 
-        <TouchableOpacity style={styles.primaryButton} onPress={chooseFile} testID="choose-import-file">
+        <TouchableOpacity style={styles.primaryButton} onPress={chooseFile} disabled={picking || submitting} testID="choose-import-file">
           <Ionicons name="cloud-upload-outline" size={21} color={colors.primaryFg} />
-          <Text style={styles.primaryButtonText}>{fileName ? "Scegli un altro file" : "Scegli file CSV"}</Text>
+          <Text style={styles.primaryButtonText}>{picking ? "Apertura file…" : fileName ? "Scegli un altro file" : "Scegli file CSV"}</Text>
         </TouchableOpacity>
-        <TouchableOpacity style={styles.secondaryButton} onPress={downloadTemplate}>
+        {Platform.OS === "web" && <TouchableOpacity style={styles.secondaryButton} onPress={downloadTemplate}>
           <Ionicons name="download-outline" size={19} color={colors.textPrimary} />
           <Text style={styles.secondaryButtonText}>Scarica modello CSV</Text>
-        </TouchableOpacity>
+        </TouchableOpacity>}
         {fileName && <Text style={styles.fileName}>File: {fileName}</Text>}
 
         {csvText.length > 0 && (
@@ -368,7 +391,7 @@ export default function ImportShiftsScreen() {
 
             <TouchableOpacity
               style={[styles.importButton, (validation.errors.length > 0 || submitting) && styles.disabled]}
-              disabled={validation.errors.length > 0 || submitting}
+              disabled={validation.errors.length > 0 || submitting || picking}
               onPress={confirmImport}
               testID="confirm-import"
             >
