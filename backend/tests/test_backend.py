@@ -449,11 +449,11 @@ def test_month_import_validates_before_writing(api, users):
 def test_month_import_allows_authorized_secondary_roles(api, users):
     andrea = api.post(
         "/api/users",
-        json={"name": "Caddeo Andrea", "role": "Autista", "pin": "4411"},
+        json={"name": "Caddeo Andrea", "role": "Autista", "pin": "4411", "secondary_roles": ["Soccorritore"]},
     )
     lucia = api.post(
         "/api/users",
-        json={"name": "Murtas Lucia", "role": "Soccorritore", "pin": "4422"},
+        json={"name": "Murtas Lucia", "role": "Soccorritore", "pin": "4422", "secondary_roles": ["Capoturno"]},
     )
     assert andrea.status_code == 200, andrea.text
     assert lucia.status_code == 200, lucia.text
@@ -465,6 +465,7 @@ def test_month_import_allows_authorized_secondary_roles(api, users):
         "/api/shifts/import",
         json={
             "replace_month": False,
+            "confirm_secondary_roles": True,
             "teams": [
                 {
                     "date": "2033-09-01",
@@ -499,7 +500,72 @@ def test_month_import_allows_authorized_secondary_roles(api, users):
         },
     )
     assert unauthorized.status_code == 400
-    assert "non Soccorritore" in unauthorized.json()["detail"]
+    assert "non è abilitato come Soccorritore" in unauthorized.json()["detail"]
+
+
+def test_admin_can_configure_and_confirm_secondary_role(api, users):
+    driver, backup = by_role(users, "Autista")[:2]
+    leader = by_role(users, "Capoturno")[0]
+    medic = by_role(users, "Soccorritore")[0]
+    day = "2062-06-02"
+    original = {
+        "date": day, "shift_type": "Mattina", "user_ids": [driver["id"], leader["id"], medic["id"]],
+    }
+    initial = api.put("/api/shift-teams", json=original)
+    assert initial.status_code == 200, initial.text
+    cross = {**original, "user_ids": [driver["id"], leader["id"], backup["id"]],
+             "roles": ["Autista", "Capoturno", "Soccorritore"]}
+    assert api.put("/api/shift-teams", json={**cross, "confirm_secondary_roles": True}).status_code == 400
+    member_headers = login_headers(api, backup, "1102")
+    endpoint = f"/api/users/{backup['id']}"
+    assert api.patch(endpoint, json={"secondary_roles": ["Soccorritore"]}, headers=member_headers).status_code == 403
+    assert api.patch(endpoint, json={"secondary_roles": ["Autista"]}).status_code == 400
+    assert api.patch(endpoint, json={"secondary_roles": ["Soccorritore", "Capoturno"]}).status_code == 200
+    login_list = api.get("/api/auth/users", headers={"Authorization": ""}).json()
+    assert all("secondary_roles" not in user for user in login_list)
+    assert api.put("/api/shift-teams", json={**cross, "user_ids": [
+        backup["id"], leader["id"], backup["id"],
+    ], "confirm_secondary_roles": True}).status_code == 422
+    assert api.put("/api/shift-teams", json=cross).status_code == 409
+    assert api.post("/api/shifts/import", json={"teams": [cross]}).status_code == 409
+    assert api.get("/api/shifts", params={"date_str": day}).json() == initial.json()
+    updated = api.put("/api/shift-teams", json={**cross, "confirm_secondary_roles": True})
+    assert updated.status_code == 200, updated.text
+    slot = next(shift for shift in updated.json() if shift["role"] == "Soccorritore")
+    assert slot["user_id"] == backup["id"]
+    assert slot["id"] == next(shift["id"] for shift in initial.json() if shift["role"] == "Soccorritore")
+    assert api.get(endpoint).json()["role"] == "Autista"
+    assert api.put("/api/shift-teams", json=cross).status_code == 200
+    assert api.patch(endpoint, json={"secondary_roles": ["Capoturno"]}).status_code == 409
+
+
+def test_legacy_roles_remain_editable_for_existing_users(api, users):
+    driver = by_role(users, "Autista")[0]
+    assert api.patch(f"/api/users/{driver['id']}", json={"name": "Caddeo Andrea"}).status_code == 200
+    # Simulate the pre-feature document without a stored list.
+    asyncio.run(server.db.users.update_one({"id": driver["id"]}, {"$unset": {"secondary_roles": ""}}))
+    endpoint = f"/api/users/{driver['id']}"
+    assert api.get(endpoint).json()["secondary_roles"] == ["Soccorritore"]
+    assert api.patch(endpoint, json={"secondary_roles": []}).json()["secondary_roles"] == []
+    assert api.get(endpoint).json()["secondary_roles"] == []
+
+
+def test_swap_into_secondary_role_requires_recipient_confirmation(api, users):
+    medic = by_role(users, "Soccorritore")[0]
+    backup = by_role(users, "Autista")[1]
+    assert api.patch(f"/api/users/{backup['id']}", json={"secondary_roles": ["Soccorritore"]}).status_code == 200
+    shift = create_shift(api, medic, "2062-06-03").json()
+    request = api.post("/api/swaps", json={
+        "from_user_id": medic["id"], "to_user_id": backup["id"], "shift_id": shift["id"],
+    })
+    assert request.status_code == 200, request.text
+    assert request.json()["shift_role"] == "Soccorritore"
+    endpoint = f"/api/swaps/{request.json()['id']}?action=accept"
+    member_headers = login_headers(api, backup, "1102")
+    assert api.patch(endpoint, headers=member_headers).status_code == 409
+    assert api.patch(f"{endpoint}&confirm_secondary_roles=true", headers=member_headers).status_code == 200
+    stored = api.get("/api/shifts", params={"date_str": shift["date"]}).json()[0]
+    assert (stored["user_id"], stored["role"]) == (backup["id"], "Soccorritore")
 
 
 def test_sickness_is_immediately_active_for_user_and_admin(api, users):

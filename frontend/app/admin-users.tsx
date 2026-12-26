@@ -6,6 +6,7 @@ import { Ionicons } from "@expo/vector-icons";
 import { useUser, User } from "@/src/context/UserContext";
 import { colors, roleColor } from "@/src/theme";
 import { apiErrorMessage, apiRequest } from "@/src/api";
+import { OPERATIONAL_ROLES, type OperationalRole } from "@/src/utils/roles";
 
 const ROLES: User["role"][] = ["Autista", "Capoturno", "Soccorritore", "Volontario"];
 
@@ -19,6 +20,7 @@ export default function AdminUsersScreen() {
   const [editingUser, setEditingUser] = useState<User | null>(null);
   const [editName, setEditName] = useState("");
   const [editRole, setEditRole] = useState<typeof ROLES[number]>("Autista");
+  const [editSecondaryRoles, setEditSecondaryRoles] = useState<OperationalRole[]>([]);
   const [editPin, setEditPin] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
@@ -63,6 +65,7 @@ export default function AdminUsersScreen() {
     setEditingUser(u);
     setEditName(u.name);
     setEditRole(u.role as typeof ROLES[number]);
+    setEditSecondaryRoles(u.secondary_roles || []);
     setEditPin("");
   };
 
@@ -78,7 +81,10 @@ export default function AdminUsersScreen() {
       await apiRequest(`/api/users/${editingUser.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: editName.trim(), role: editRole }),
+        body: JSON.stringify({
+          name: editName.trim(), role: editRole,
+          secondary_roles: editRole === "Volontario" ? [] : editSecondaryRoles.filter((role) => role !== editRole),
+        }),
       });
       if (editPin) {
         await apiRequest(`/api/auth/users/${editingUser.id}/reset-pin`, {
@@ -215,6 +221,7 @@ export default function AdminUsersScreen() {
                   <View style={[styles.userDot, { backgroundColor: roleColor(u.role) }]} />
                   <View style={{ flex: 1 }}>
                     <Text style={styles.userName}>{u.name}</Text>
+                    {!!u.secondary_roles?.length && <Text style={styles.pinHelp}>Anche: {u.secondary_roles.join(", ")}</Text>}
                     {u.is_admin && <Text style={styles.adminLabel}>Amministratore</Text>}
                   </View>
                   <TouchableOpacity onPress={() => openEdit(u)} style={styles.iconBtn} testID={`edit-${u.id}`}>
@@ -256,6 +263,7 @@ export default function AdminUsersScreen() {
                 placeholderTextColor={colors.textMuted}
                 testID="edit-name-input"
               />
+              <Text style={styles.pinHelp}>Ruolo principale</Text>
               <View style={styles.roleRow}>
                 {ROLES.map((r) => (
                   <TouchableOpacity
@@ -267,6 +275,23 @@ export default function AdminUsersScreen() {
                   </TouchableOpacity>
                 ))}
               </View>
+              {editRole !== "Volontario" && (
+                <>
+                  <Text style={styles.pinHelp}>Ruoli aggiuntivi abilitati</Text>
+                  <View style={styles.roleRow}>
+                    {OPERATIONAL_ROLES.filter((role) => role !== editRole).map((role) => {
+                      const enabled = editSecondaryRoles.includes(role);
+                      return (
+                        <TouchableOpacity key={role} accessibilityRole="checkbox" accessibilityState={{ checked: enabled }}
+                          style={[styles.roleBtn, enabled && { backgroundColor: roleColor(role), borderColor: roleColor(role) }]}
+                          onPress={() => setEditSecondaryRoles((current) => enabled ? current.filter((entry) => entry !== role) : [...current, role])}>
+                          <Text style={[styles.roleText, enabled && { color: "#FFF" }]}>{enabled ? "✓ " : ""}{role}</Text>
+                        </TouchableOpacity>
+                      );
+                    })}
+                  </View>
+                </>
+              )}
               {editingUser?.id !== currentUser.id && (
                 <>
                   <Text style={styles.pinHelp}>Nuovo PIN (lascia vuoto per non cambiarlo)</Text>

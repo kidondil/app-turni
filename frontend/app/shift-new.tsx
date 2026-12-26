@@ -11,11 +11,11 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
-import { useUser, User } from "@/src/context/UserContext";
+import { useUser } from "@/src/context/UserContext";
 import { colors, roleColor, shiftStyle, SHIFT_TYPES, ShiftType } from "@/src/theme";
 import { apiErrorMessage, apiRequest } from "@/src/api";
+import { canCoverRole, OPERATIONAL_ROLES as ROLES, type OperationalRole as Role } from "@/src/utils/roles";
 
-type Role = Exclude<User["role"], "Volontario">;
 type Shift = {
   id: string;
   date: string;
@@ -25,7 +25,6 @@ type Shift = {
   role: Role;
 };
 
-const ROLES: Role[] = ["Autista", "Capoturno", "Soccorritore"];
 const EMPTY_TEAM: Record<Role, string | null> = {
   Autista: null,
   Capoturno: null,
@@ -43,6 +42,7 @@ export default function ShiftNewScreen() {
   const date = params.date || new Date().toISOString().slice(0, 10);
   const [shiftType, setShiftType] = useState<ShiftType>(params.shift_type || "Mattina");
   const [selectedByRole, setSelectedByRole] = useState<Record<Role, string | null>>({ ...EMPTY_TEAM });
+  const [originalTeam, setOriginalTeam] = useState({ ...EMPTY_TEAM });
   const [teamExists, setTeamExists] = useState(false);
   const [loadingTeam, setLoadingTeam] = useState(true);
   const [submitting, setSubmitting] = useState(false);
@@ -59,6 +59,7 @@ export default function ShiftNewScreen() {
           if (ROLES.includes(member.role)) next[member.role] = member.user_id;
         });
         setSelectedByRole(next);
+        setOriginalTeam(next);
         setTeamExists(members.length > 0);
       })
       .catch((error) => {
@@ -85,13 +86,15 @@ export default function ShiftNewScreen() {
   }
 
   const selectUser = (role: Role, userId: string) => {
-    setSelectedByRole((current) => ({
-      ...current,
-      [role]: current[role] === userId ? null : userId,
-    }));
+    setSelectedByRole((current) => {
+      const next = { ...current };
+      for (const other of ROLES) if (other !== role && next[other] === userId) next[other] = null;
+      next[role] = current[role] === userId ? null : userId;
+      return next;
+    });
   };
 
-  const submit = async () => {
+  const submit = async (confirmed = false) => {
     if (!complete) {
       Alert.alert("Squadra incompleta", "Seleziona una persona per ogni gruppo");
       return;
@@ -101,7 +104,7 @@ export default function ShiftNewScreen() {
       await apiRequest("/api/shift-teams", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ date, shift_type: shiftType, user_ids: selectedUsers }),
+        body: JSON.stringify({ date, shift_type: shiftType, user_ids: selectedUsers, roles: ROLES, confirm_secondary_roles: confirmed }),
       });
       Alert.alert(
         "Squadra salvata",
@@ -113,6 +116,20 @@ export default function ShiftNewScreen() {
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const confirmTeam = () => {
+    const substitutions = ROLES.flatMap((role) => {
+      const user = users.find(({ id }) => id === selectedByRole[role]);
+      return user && user.role !== role && user.id !== originalTeam[role]
+        ? [`${user.name}: da ${user.role} a ${role}`] : [];
+    });
+    if (!substitutions.length) { void submit(); return; }
+    Alert.alert("Conferma sostituzione di ruolo",
+      `${substitutions.join("\n")}\n\nConfermi queste assegnazioni per il turno?`, [
+        { text: "Annulla", style: "cancel" },
+        { text: "Conferma", onPress: () => void submit(true) },
+      ]);
   };
 
   const deleteTeam = () => {
@@ -200,8 +217,8 @@ export default function ShiftNewScreen() {
           <ActivityIndicator color={colors.primary} style={{ marginTop: 30 }} />
         ) : (
           ROLES.map((role) => {
-            const roleUsers = users.filter((user) => user.role === role);
             const selectedId = selectedByRole[role];
+            const roleUsers = users.filter((user) => canCoverRole(user, role) || originalTeam[role] === user.id);
             return (
               <View key={role} style={styles.roleCard}>
                 <View style={styles.roleHeader}>
@@ -227,10 +244,10 @@ export default function ShiftNewScreen() {
                           },
                         ]}
                         onPress={() => selectUser(role, user.id)}
-                        testID={`user-pick-${user.id}`}
+                        testID={`user-pick-${role}-${user.id}`}
                       >
                         <Text style={[styles.userChipText, selected && styles.userChipTextSelected]}>
-                          {user.name}
+                          {user.name}{user.role !== role ? " · ruolo aggiuntivo" : ""}
                         </Text>
                       </TouchableOpacity>
                     );
@@ -243,7 +260,7 @@ export default function ShiftNewScreen() {
 
         <TouchableOpacity
           style={[styles.submitBtn, (!complete || submitting || loadingTeam) && styles.disabled]}
-          onPress={submit}
+          onPress={confirmTeam}
           disabled={!complete || submitting || loadingTeam}
           testID="submit-team"
         >

@@ -114,11 +114,15 @@ SEED_USERS_DEMO = [  # Mantenuti come riferimento, NON più auto-seedati
 
 
 # ============ MODELS ============
+OperationalRole = Literal["Autista", "Capoturno", "Soccorritore"]
+
+
 class User(BaseModel):
     id: str
     name: str
     role: str
     is_admin: bool = False
+    secondary_roles: List[OperationalRole] = Field(default_factory=list)
 
 
 class Shift(BaseModel):
@@ -155,6 +159,8 @@ class ShiftCreate(BaseModel):
     date: str
     shift_type: Literal["Mattina", "Pomeriggio", "Trasporti", "Notte"]
     user_id: str
+    role: Optional[OperationalRole] = None
+    confirm_secondary_roles: bool = False
 
     @field_validator("date")
     @classmethod
@@ -166,6 +172,9 @@ class ShiftTeamUpsert(BaseModel):
     date: str
     shift_type: Literal["Mattina", "Pomeriggio", "Trasporti", "Notte"]
     user_ids: List[str] = Field(min_length=3, max_length=3)
+    # Legacy clients send unordered IDs; new clients specify the role of each ID.
+    roles: Optional[List[OperationalRole]] = Field(default=None, min_length=3, max_length=3)
+    confirm_secondary_roles: bool = False
 
     @field_validator("date")
     @classmethod
@@ -203,6 +212,7 @@ class ShiftImportRequest(BaseModel):
     absences: List[ShiftImportAbsence] = Field(default_factory=list, max_length=200)
     replace_month: bool = False
     replace_imported_vacations: bool = False
+    confirm_secondary_roles: bool = False
 
     @model_validator(mode="after")
     def validate_content(self):
@@ -224,6 +234,7 @@ class SwapRequest(BaseModel):
     shift_id: str
     shift_date: str
     shift_type: str
+    shift_role: Optional[OperationalRole] = None
     status: str  # pending/accepted/rejected/cancelled
     created_at: str
     message: Optional[str] = None
@@ -296,6 +307,7 @@ class UserCreate(BaseModel):
     name: str
     role: str
     pin: str
+    secondary_roles: List[OperationalRole] = Field(default_factory=list, max_length=2)
 
     @field_validator("pin")
     @classmethod
@@ -306,6 +318,7 @@ class UserCreate(BaseModel):
 class UserUpdate(BaseModel):
     name: Optional[str] = None
     role: Optional[str] = None
+    secondary_roles: Optional[List[OperationalRole]] = Field(default=None, max_length=2)
 
 
 class LeaveBalanceUpdate(BaseModel):
@@ -440,7 +453,10 @@ def verify_pin(pin: str, encoded: str) -> bool:
 
 
 def public_user(user: dict) -> dict:
-    return {key: user[key] for key in ("id", "name", "role", "is_admin")}
+    return {
+        **{key: user[key] for key in ("id", "name", "role", "is_admin")},
+        "secondary_roles": effective_secondary_roles(user),
+    }
 
 
 async def create_session(user_id: str) -> str:
@@ -700,12 +716,14 @@ async def validate_shift_assignment(
     date_str: str,
     shift_type: str,
     user: dict,
+    role: Optional[str] = None,
     exclude_shift_id: Optional[str] = None,
     exclude_shift_ids: Optional[List[str]] = None,
 ):
     """Reject assignments that break the one-person-per-group roster rules."""
     if user.get("role") not in OPERATIONAL_ROLES:
         raise HTTPException(400, "I volontari si aggiungono dal calendario come presenza extra")
+    role = role or user["role"]
     ignored_ids = list(dict.fromkeys([
         *(exclude_shift_ids or []),
         *([exclude_shift_id] if exclude_shift_id else []),
@@ -718,14 +736,18 @@ async def validate_shift_assignment(
     occupied_role_query = {
         "date": date_str,
         "shift_type": shift_type,
-        "role": user["role"],
+        "role": role,
     }
     ignore_current(occupied_role_query)
     if await db.shifts.find_one(occupied_role_query, {"_id": 0}):
         raise HTTPException(
             409,
-            f"Il gruppo {user['role']} è già assegnato al turno {shift_type} del {format_iso_date_it(date_str)}",
+            f"Il gruppo {role} è già assegnato al turno {shift_type} del {format_iso_date_it(date_str)}",
         )
+    same_user_query = {"date": date_str, "shift_type": shift_type, "user_id": user["id"]}
+    ignore_current(same_user_query)
+    if await db.shifts.find_one(same_user_query, {"_id": 0}):
+        raise HTTPException(409, f"{user['name']} è già in questa squadra con un altro ruolo")
 
     leave = await db.leaves.find_one(
         {
@@ -785,17 +807,43 @@ def import_role_person_key(value: str) -> str:
     return " ".join(sorted(without_accents.casefold().split()))
 
 
-EXTRA_IMPORT_ROLES = {
+LEGACY_SECONDARY_ROLES = {
     import_role_person_key("Andrea Caddeo"): {ROLE_SOCCORRITORE},
     import_role_person_key("Lucia Murtas"): {ROLE_CAPOTURNO},
 }
 
 
-def allowed_import_roles(user: dict) -> set[str]:
-    return {
-        user["role"],
-        *EXTRA_IMPORT_ROLES.get(import_role_person_key(user.get("name", "")), set()),
-    }
+def effective_secondary_roles(user: dict) -> list[str]:
+    if user["role"] not in OPERATIONAL_ROLES:
+        return []
+    configured = user.get("secondary_roles")
+    if configured is None:
+        configured = LEGACY_SECONDARY_ROLES.get(import_role_person_key(user.get("name", "")), ())
+    return [role for role in IMPORT_ROLE_ORDER if role != user["role"] and role in configured]
+
+
+def allowed_shift_roles(user: dict) -> set[str]:
+    if user["role"] not in OPERATIONAL_ROLES:
+        return set()
+    return {user["role"], *effective_secondary_roles(user)}
+
+
+def validate_secondary_roles(primary: str, secondary: list[str]) -> list[str]:
+    if (secondary and primary == ROLE_VOLONTARIO) or primary in secondary or len(set(secondary)) != len(secondary):
+        raise HTTPException(400, "I ruoli aggiuntivi devono essere distinti e diversi da quello principale; non sono previsti per i volontari")
+    return secondary
+
+
+def check_assignment_role(
+    user: dict, role: str, confirmed: bool, *, already_assigned: bool = False,
+) -> None:
+    # Saving another member of a team must not force a historical role to change.
+    if already_assigned:
+        return
+    if role not in allowed_shift_roles(user):
+        raise HTTPException(400, f"{user['name']} non è abilitato come {role}")
+    if role != user["role"] and not confirmed:
+        raise HTTPException(409, f"Conferma l'assegnazione di {user['name']} come {role} (ruolo principale: {user['role']})")
 
 
 @api_router.get("/setup/status")
@@ -811,7 +859,7 @@ async def setup_status():
     }
 
 
-@api_router.get("/auth/users", response_model=List[User])
+@api_router.get("/auth/users", response_model=List[User], response_model_exclude={"__all__": {"secondary_roles"}})
 async def public_users_for_login():
     users = await db.users.find({}, {"_id": 0, "pin_hash": 0}).sort("name", 1).to_list(200)
     return [User(**user) for user in users]
@@ -979,7 +1027,7 @@ async def setup_reset(_: dict = Depends(require_admin)):
 @api_router.get("/users", response_model=List[User])
 async def list_users(_: dict = Depends(get_current_user)):
     users = await db.users.find({}, {"_id": 0, "pin_hash": 0}).to_list(100)
-    return [User(**u) for u in users]
+    return [User(**public_user(u)) for u in users]
 
 
 @api_router.get("/users/{user_id}", response_model=User)
@@ -987,7 +1035,7 @@ async def get_user(user_id: str, _: dict = Depends(get_current_user)):
     u = await db.users.find_one({"id": user_id}, {"_id": 0})
     if not u:
         raise HTTPException(404, "User not found")
-    return User(**u)
+    return User(**public_user(u))
 
 
 @api_router.post("/users", response_model=User)
@@ -1002,11 +1050,12 @@ async def create_user(payload: UserCreate, _: dict = Depends(require_admin)):
         "id": str(uuid.uuid4()),
         "name": payload.name.strip(),
         "role": payload.role,
+        "secondary_roles": validate_secondary_roles(payload.role, payload.secondary_roles),
         "is_admin": False,  # Gestione admin tramite endpoint dedicato
         "pin_hash": hash_pin(payload.pin),
     }
     await db.users.insert_one(user.copy())
-    return User(**user)
+    return User(**public_user(user))
 
 
 @api_router.patch("/users/{user_id}", response_model=User)
@@ -1037,6 +1086,20 @@ async def update_user(user_id: str, payload: UserUpdate, _: dict = Depends(requi
                     f"Rimuovi prima le {future_assignments} presenze future dell'utente",
                 )
         updates["role"] = payload.role
+    if payload.secondary_roles is not None:
+        updates["secondary_roles"] = validate_secondary_roles(updates.get("role", user["role"]), payload.secondary_roles)
+        removed = set(effective_secondary_roles(user)) - set(payload.secondary_roles)
+        removed.discard(updates.get("role", user["role"]))
+        if removed and await db.shifts.find_one({
+            "user_id": user_id, "role": {"$in": list(removed)},
+            "date": {"$gte": today_italy().isoformat()},
+        }, {"_id": 0, "id": 1}):
+            raise HTTPException(409, "Riassegna prima i turni futuri nei ruoli che vuoi rimuovere")
+    elif updates.get("role", user["role"]) != user["role"] or ("name" in updates and "secondary_roles" not in user):
+        primary = updates.get("role", user["role"])
+        updates["secondary_roles"] = [
+            role for role in effective_secondary_roles(user) if role != primary and primary in OPERATIONAL_ROLES
+        ]
     if updates:
         await db.users.update_one({"id": user_id}, {"$set": updates})
         # Propagate name/role to denormalized fields
@@ -1047,7 +1110,7 @@ async def update_user(user_id: str, payload: UserUpdate, _: dict = Depends(requi
             await db.swaps.update_many({"to_user_id": user_id}, {"$set": {"to_user_name": updates["name"]}})
             await db.leaves.update_many({"user_id": user_id}, {"$set": {"user_name": updates["name"]}})
     user = await db.users.find_one({"id": user_id}, {"_id": 0})
-    return User(**user)
+    return User(**public_user(user))
 
 
 @api_router.delete("/users/{user_id}")
@@ -1200,7 +1263,9 @@ async def upsert_shift_team(
     if len(users) != 3:
         raise HTTPException(404, "Uno o più utenti non sono stati trovati")
 
-    users_by_role = {user["role"]: user for user in users}
+    by_id = {user["id"]: user for user in users}
+    roles = payload.roles if payload.roles is not None else [by_id[uid]["role"] for uid in payload.user_ids]
+    users_by_role = {role: by_id[uid] for role, uid in zip(roles, payload.user_ids)}
     if set(users_by_role) != OPERATIONAL_ROLES:
         raise HTTPException(
             400,
@@ -1212,12 +1277,18 @@ async def upsert_shift_team(
         {"_id": 0},
     ).to_list(20)
     current_ids = [shift["id"] for shift in current_team]
+    existing_assignments = {(shift["role"], shift["user_id"]) for shift in current_team}
 
-    for user in users:
+    for role, user in users_by_role.items():
+        check_assignment_role(
+            user, role, payload.confirm_secondary_roles,
+            already_assigned=(role, user["id"]) in existing_assignments,
+        )
         await validate_shift_assignment(
             date_str=payload.date,
             shift_type=payload.shift_type,
             user=user,
+            role=role,
             exclude_shift_ids=current_ids,
         )
 
@@ -1240,7 +1311,7 @@ async def upsert_shift_team(
                     "shift_type": payload.shift_type,
                     "user_id": user["id"],
                     "user_name": user["name"],
-                    "role": user["role"],
+                    "role": role,
                 }},
             )
             if current.get("user_id") != user["id"]:
@@ -1256,7 +1327,7 @@ async def upsert_shift_team(
                 "shift_type": payload.shift_type,
                 "user_id": user["id"],
                 "user_name": user["name"],
-                "role": user["role"],
+                "role": role,
                 "created_at": now_iso(),
             })
 
@@ -1364,11 +1435,7 @@ async def import_shift_teams(
         # covered in this shift even when it differs from the user's main group.
         selected_by_role = dict(zip(IMPORT_ROLE_ORDER, selected))
         for imported_role, user in selected_by_role.items():
-            if imported_role not in allowed_import_roles(user):
-                raise HTTPException(
-                    400,
-                    f"{user['name']} appartiene al gruppo {user['role']}, non {imported_role}",
-                )
+            check_assignment_role(user, imported_role, payload.confirm_secondary_roles)
         prepared_teams.append((team, selected_by_role))
 
     prepared_absences = []
@@ -1648,10 +1715,13 @@ async def create_shift(payload: ShiftCreate, _: dict = Depends(require_admin)):
     user = await db.users.find_one({"id": payload.user_id}, {"_id": 0})
     if not user:
         raise HTTPException(404, "Utente non trovato")
+    role = payload.role or user["role"]
+    check_assignment_role(user, role, payload.confirm_secondary_roles)
     await validate_shift_assignment(
         date_str=payload.date,
         shift_type=payload.shift_type,
         user=user,
+        role=role,
     )
     shift = {
         "id": str(uuid.uuid4()),
@@ -1659,7 +1729,7 @@ async def create_shift(payload: ShiftCreate, _: dict = Depends(require_admin)):
         "shift_type": payload.shift_type,
         "user_id": payload.user_id,
         "user_name": user["name"],
-        "role": user["role"],
+        "role": role,
         "created_at": now_iso(),
     }
     await db.shifts.insert_one(shift.copy())
@@ -1686,10 +1756,19 @@ async def update_shift(
     if not user:
         raise HTTPException(404, "Utente non trovato")
 
+    role = payload.role or current["role"]
+    check_assignment_role(
+        user, role, payload.confirm_secondary_roles,
+        already_assigned=(
+            current["role"] == role and current["user_id"] == user["id"]
+            and current["date"] == payload.date and current["shift_type"] == payload.shift_type
+        ),
+    )
     await validate_shift_assignment(
         date_str=payload.date,
         shift_type=payload.shift_type,
         user=user,
+        role=role,
         exclude_shift_id=shift_id,
     )
 
@@ -1698,7 +1777,7 @@ async def update_shift(
         "shift_type": payload.shift_type,
         "user_id": user["id"],
         "user_name": user["name"],
-        "role": user["role"],
+        "role": role,
     }
     await db.shifts.update_one({"id": shift_id}, {"$set": updates})
 
@@ -1706,7 +1785,9 @@ async def update_shift(
         current["user_id"] != user["id"]
         or current["date"] != payload.date
         or current["shift_type"] != payload.shift_type
+        or current["role"] != role
     ):
+        await db.swaps.delete_many({"shift_id": shift_id, "status": "pending"})
         await create_notification(
             user["id"],
             "Turno aggiornato",
@@ -1963,8 +2044,8 @@ async def create_swap(
         raise HTTPException(400, "Seleziona un collega diverso")
     if shift["user_id"] != payload.from_user_id:
         raise HTTPException(403, "Puoi cedere soltanto un tuo turno")
-    if from_user["role"] != to_user["role"]:
-        raise HTTPException(400, "Lo scambio è possibile solo tra colleghi dello stesso ruolo")
+    if shift["role"] not in allowed_shift_roles(to_user):
+        raise HTTPException(400, f"{to_user['name']} non è abilitato come {shift['role']}")
     if shift["date"] < today_italy().isoformat():
         raise HTTPException(400, "Non puoi richiedere lo scambio di un turno passato")
     pending = await db.swaps.find_one(
@@ -1983,6 +2064,7 @@ async def create_swap(
         "shift_id": payload.shift_id,
         "shift_date": shift["date"],
         "shift_type": shift["shift_type"],
+        "shift_role": shift["role"],
         "status": "pending",
         "created_at": now_iso(),
         "message": payload.message,
@@ -2002,6 +2084,7 @@ async def respond_swap(
     swap_id: str,
     action: str,
     current_user: dict = Depends(get_current_user),
+    confirm_secondary_roles: bool = False,
 ):
     if action not in ["accept", "reject", "cancel"]:
         raise HTTPException(400, "Azione non valida")
@@ -2047,13 +2130,18 @@ async def respond_swap(
         from_user = await db.users.find_one({"id": swap["from_user_id"]}, {"_id": 0})
         if not to_user or not from_user:
             raise HTTPException(404, "Utente non trovato")
-        if to_user["role"] != from_user["role"] or to_user["role"] != shift["role"]:
-            raise HTTPException(409, "I ruoli degli utenti sono cambiati: crea una nuova richiesta")
+        role = shift["role"]
+        if swap.get("shift_role", role) != role:
+            raise HTTPException(409, "Il ruolo del turno è cambiato: crea una nuova richiesta")
+        if role not in allowed_shift_roles(to_user):
+            raise HTTPException(409, "Il destinatario non è più abilitato per il ruolo di questo turno")
+        check_assignment_role(to_user, role, confirm_secondary_roles)
 
         await validate_shift_assignment(
             date_str=shift["date"],
             shift_type=shift["shift_type"],
             user=to_user,
+            role=role,
             exclude_shift_id=shift["id"],
         )
         await db.shifts.update_one(
@@ -2062,7 +2150,7 @@ async def respond_swap(
                 "$set": {
                     "user_id": to_user["id"],
                     "user_name": to_user["name"],
-                    "role": to_user["role"],
+                    "role": role,
                 }
             },
         )

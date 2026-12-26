@@ -7,6 +7,7 @@ import { useUser } from "@/src/context/UserContext";
 import { colors, shiftStyle } from "@/src/theme";
 import { apiErrorMessage, apiRequest } from "@/src/api";
 import { formatIsoDateIt } from "@/src/utils/dates";
+import { canCoverRole } from "@/src/utils/roles";
 
 type Shift = { id: string; date: string; shift_type: string; user_id: string; user_name: string; role: string };
 
@@ -33,7 +34,8 @@ export default function SwapNewScreen() {
     })();
   }, [currentUser, router]);
 
-  const colleagues = users.filter((u) => u.role === currentUser?.role && u.id !== currentUser?.id);
+  const shift = myShifts.find((entry) => entry.id === selectedShift);
+  const colleagues = shift ? users.filter((u) => u.id !== currentUser?.id && canCoverRole(u, shift.role)) : [];
 
   const submit = async () => {
     if (!selectedShift || !selectedColleague || !currentUser) {
@@ -87,12 +89,12 @@ export default function SwapNewScreen() {
                 <TouchableOpacity
                   key={s.id}
                   style={[styles.shiftOption, { backgroundColor: ss.bg, borderColor: sel ? colors.secondary : ss.border, borderWidth: sel ? 2 : 1 }]}
-                  onPress={() => setSelectedShift(s.id)}
+                  onPress={() => { setSelectedShift(s.id); setSelectedColleague(null); }}
                   testID={`shift-opt-${s.id}`}
                 >
                   <View style={{ flex: 1 }}>
                     <Text style={[styles.shiftDate, { color: ss.text }]}>{formatIsoDateIt(s.date)}</Text>
-                    <Text style={[styles.shiftType, { color: ss.text }]}>{s.shift_type} · {ss.time}</Text>
+                    <Text style={[styles.shiftType, { color: ss.text }]}>{s.shift_type} · {ss.time} · {s.role}</Text>
                   </View>
                   {sel && <Ionicons name="checkmark-circle" size={22} color={ss.text} />}
                 </TouchableOpacity>
@@ -100,7 +102,7 @@ export default function SwapNewScreen() {
             })
           )}
 
-          <Text style={[styles.label, { marginTop: 24 }]}>Collega ({currentUser.role})</Text>
+          <Text style={[styles.label, { marginTop: 24 }]}>{shift ? `Collega abilitato come ${shift.role}` : "Scegli prima un turno"}</Text>
           <View style={styles.colleaguesGrid}>
             {colleagues.map((c) => {
               const sel = c.id === selectedColleague;
@@ -111,7 +113,9 @@ export default function SwapNewScreen() {
                   onPress={() => setSelectedColleague(c.id)}
                   testID={`colleague-${c.id}`}
                 >
-                  <Text style={[styles.colleagueText, sel && styles.colleagueTextActive]}>{c.name}</Text>
+                  <Text style={[styles.colleagueText, sel && styles.colleagueTextActive]}>
+                    {c.name}{c.role !== shift?.role ? " · ruolo aggiuntivo" : ""}
+                  </Text>
                 </TouchableOpacity>
               );
             })}
