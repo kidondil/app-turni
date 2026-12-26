@@ -162,8 +162,8 @@ export default function HomeScreen() {
                       <Text style={[styles.myShiftType, { color: ss.text }]}>{myShift.shift_type}</Text>
                       <Text style={[styles.myShiftTime, { color: ss.text }]}>{ss.time}</Text>
                     </View>
-                    <View style={[styles.roleBadge, { backgroundColor: roleColor(currentUser.role) }]}>
-                      <Text style={styles.roleBadgeText}>{currentUser.role}</Text>
+                    <View style={[styles.roleBadge, { backgroundColor: roleColor(myShift.role) }]}>
+                      <Text style={styles.roleBadgeText}>{myShift.role}</Text>
                     </View>
                   </View>
                 </View>

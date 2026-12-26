@@ -17,6 +17,7 @@ type Swap = {
   shift_id: string;
   shift_date: string;
   shift_type: string;
+  shift_role?: string;
   status: string;
   message?: string;
   created_at: string;
@@ -51,14 +52,25 @@ export default function SwapsScreen() {
     load();
   }, [load, currentUser, router]));
 
-  const respondSwap = async (id: string, action: "accept" | "reject") => {
+  const respondSwap = async (id: string, action: "accept" | "reject", confirmed = false) => {
     try {
-      await apiRequest(`/api/swaps/${id}?action=${action}`, { method: "PATCH" });
+      await apiRequest(`/api/swaps/${id}?action=${action}&confirm_secondary_roles=${confirmed}`, { method: "PATCH" });
       Alert.alert("Successo", `Scambio ${action === "accept" ? "accettato" : "rifiutato"}`);
       load();
     } catch (e) {
       Alert.alert("Errore", apiErrorMessage(e, "Impossibile aggiornare lo scambio"));
     }
+  };
+
+  const acceptSwap = (swap: Swap) => {
+    if (!swap.shift_role || swap.shift_role === currentUser?.role) {
+      void respondSwap(swap.id, "accept");
+      return;
+    }
+    Alert.alert("Conferma ruolo aggiuntivo", `Per questo turno coprirai il ruolo ${swap.shift_role} anziché ${currentUser?.role}. Vuoi accettare?`, [
+      { text: "Annulla", style: "cancel" },
+      { text: "Conferma e accetta", onPress: () => void respondSwap(swap.id, "accept", true) },
+    ]);
   };
 
   const cancelSwap = (swap: Swap) => {
@@ -150,7 +162,7 @@ export default function SwapsScreen() {
                         <Text style={[styles.statusText, statusStyle(s.status).text]}>{statusLabel(s.status)}</Text>
                       </View>
                     </View>
-                    <Text style={styles.swapDate}>{formatIsoDateIt(s.shift_date)}</Text>
+                    <Text style={styles.swapDate}>{formatIsoDateIt(s.shift_date)}{s.shift_role ? ` · ${s.shift_role}` : ""}</Text>
                     <Text style={styles.swapPeople}>
                       {isIncoming ? `Da: ${s.from_user_name}` : `A: ${s.to_user_name}`}
                     </Text>
@@ -167,7 +179,7 @@ export default function SwapsScreen() {
                         </TouchableOpacity>
                         <TouchableOpacity
                           style={styles.acceptBtn}
-                          onPress={() => respondSwap(s.id, "accept")}
+                          onPress={() => acceptSwap(s)}
                           testID={`accept-${s.id}`}
                         >
                           <Text style={styles.acceptText}>Accetta</Text>

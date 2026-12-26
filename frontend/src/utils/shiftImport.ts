@@ -30,26 +30,7 @@ const normalize = (value: string) => value
   .trim()
   .toLocaleLowerCase("it-IT");
 
-export type ImportRole = "Autista" | "Capoturno" | "Soccorritore";
-
-const importRolePersonKey = (value: string) => normalize(value)
-  .split(/\s+/)
-  .filter(Boolean)
-  .sort()
-  .join(" ");
-
-const EXTRA_IMPORT_ROLES: Record<string, ImportRole[]> = {
-  [importRolePersonKey("Andrea Caddeo")]: ["Soccorritore"],
-  [importRolePersonKey("Lucia Murtas")]: ["Capoturno"],
-};
-
-export const canImportUserAsRole = (
-  userName: string,
-  primaryRole: string,
-  importedRole: ImportRole,
-) => primaryRole === importedRole
-  || EXTRA_IMPORT_ROLES[importRolePersonKey(userName)]?.includes(importedRole)
-  || false;
+export type { OperationalRole as ImportRole } from "@/src/utils/roles";
 
 const parseCsvLine = (line: string, delimiter: string) => {
   const values: string[] = [];

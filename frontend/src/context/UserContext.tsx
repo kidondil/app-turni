@@ -13,6 +13,7 @@ export type User = {
   id: string;
   name: string;
   role: "Autista" | "Capoturno" | "Soccorritore" | "Volontario";
+  secondary_roles?: ("Autista" | "Capoturno" | "Soccorritore")[];
   is_admin: boolean;
 };
 

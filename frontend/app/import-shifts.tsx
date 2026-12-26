@@ -18,13 +18,13 @@ import { useUser, User } from "@/src/context/UserContext";
 import { colors, monthNamesIt, SHIFT_TYPES, shiftStyle } from "@/src/theme";
 import { formatIsoDateIt } from "@/src/utils/dates";
 import {
-  canImportUserAsRole,
   ImportRole,
   normalizeImportName,
   parseShiftImportCsv,
   ShiftImportAbsenceRow,
   ShiftImportRow,
 } from "@/src/utils/shiftImport";
+import { canCoverRole } from "@/src/utils/roles";
 
 type ImportTeam = {
   date: string;
@@ -78,6 +78,7 @@ export default function ImportShiftsScreen() {
     const lookup = new Map(users.map((user) => [normalizeImportName(user.name), user]));
     const teams: ImportTeam[] = [];
     const absences: ImportAbsence[] = [];
+    const secondary = new Set<string>();
     parsed.rows.forEach((row) => {
       const selected: User[] = [];
       roleFields.forEach(({ field, role }) => {
@@ -85,10 +86,11 @@ export default function ImportShiftsScreen() {
         const user = lookup.get(normalizeImportName(name));
         if (!user) {
           errors.push(`Riga ${row.line}: “${name}” non è presente nell'app`);
-        } else if (!canImportUserAsRole(user.name, user.role, role)) {
-          errors.push(`Riga ${row.line}: ${name} appartiene al gruppo ${user.role}, non ${role}`);
+        } else if (!canCoverRole(user, role)) {
+          errors.push(`Riga ${row.line}: ${name} non è abilitato come ${role}`);
         } else {
           selected.push(user);
+          if (user.role !== role) secondary.add(`${user.name}: da ${user.role} a ${role}`);
         }
       });
       if (selected.length === 3) {
@@ -121,7 +123,7 @@ export default function ImportShiftsScreen() {
       ...parsed.absences.flatMap((absence) => [absence.start_date.slice(0, 7), absence.end_date.slice(0, 7)]),
     ]);
     if (months.size > 1) errors.push("Il file deve contenere un solo mese");
-    return { errors: [...new Set(errors)], teams, absences };
+    return { errors: [...new Set(errors)], teams, absences, secondary: [...secondary] };
   }, [parsed, users]);
 
   const rowsByDate = useMemo(() => {
@@ -183,7 +185,7 @@ export default function ImportShiftsScreen() {
     URL.revokeObjectURL(url);
   };
 
-  const submit = async () => {
+  const submit = async (confirmed: boolean) => {
     setSubmitting(true);
     try {
       const result = await apiRequest<ImportResult>("/api/shifts/import", {
@@ -194,6 +196,7 @@ export default function ImportShiftsScreen() {
           absences: validation.absences,
           replace_month: replaceMonth,
           replace_imported_vacations: replaceMonth && replaceVacations,
+          confirm_secondary_roles: confirmed,
         }),
       });
       Alert.alert(
@@ -210,14 +213,16 @@ export default function ImportShiftsScreen() {
 
   const confirmImport = () => {
     if (validation.errors.length > 0 || (validation.teams.length === 0 && validation.absences.length === 0)) return;
+    const roleWarning = validation.secondary.length
+      ? `\n\nRuoli diversi da quelli principali:\n${validation.secondary.join("\n")}\n\nConfermi anche queste assegnazioni?` : "";
     Alert.alert(
       replaceMonth ? `Sostituire ${monthLabel}?` : `Aggiornare ${monthLabel}?`,
-      replaceMonth
+      (replaceMonth
         ? `I turni e le malattie importate per il mese verranno sostituiti dal file.${replaceVacations ? " Anche tutte le ferie importate per il mese saranno sostituite." : " Le ferie già importate saranno conservate."} Le assenze registrate nell’app non verranno cancellate.`
-        : "Saranno aggiornati soltanto i turni e le assenze presenti nel file; gli altri resteranno invariati.",
+        : "Saranno aggiornati soltanto i turni e le assenze presenti nel file; gli altri resteranno invariati.") + roleWarning,
       [
         { text: "Annulla", style: "cancel" },
-        { text: replaceMonth ? "Sostituisci mese" : "Importa", style: replaceMonth ? "destructive" : "default", onPress: submit },
+        { text: replaceMonth ? "Sostituisci mese" : "Importa", style: replaceMonth ? "destructive" : "default", onPress: () => void submit(!!roleWarning) },
       ],
     );
   };
