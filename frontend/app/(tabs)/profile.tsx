@@ -6,6 +6,8 @@ import { Ionicons } from "@expo/vector-icons";
 import { useUser } from "@/src/context/UserContext";
 import { colors, roleColor } from "@/src/theme";
 import { apiErrorMessage, apiRequest } from "@/src/api";
+import PersonalizeProfile from "@/src/components/PersonalizeProfile";
+import { supportsPersonalization } from "@/src/utils/personalization";
 import { formatIsoDateIt, todayIsoLocal } from "@/src/utils/dates";
 
 type Stats = {
@@ -128,9 +130,11 @@ export default function ProfileScreen() {
       >
         {/* Profile header */}
         <View style={styles.profileHeader}>
-          <View style={[styles.avatar, { backgroundColor: roleColor(currentUser.role) }]}>
-            <Text style={styles.avatarText}>{initials}</Text>
-          </View>
+          {supportsPersonalization
+            ? <PersonalizeProfile key={currentUser.id} userId={currentUser.id} name={currentUser.name} role={currentUser.role} />
+            : <View style={[styles.avatar, { backgroundColor: roleColor(currentUser.role) }]}>
+                <Text style={styles.avatarText}>{initials}</Text>
+              </View>}
           <View style={{ flex: 1, marginLeft: 14 }}>
             <Text style={styles.userName}>{currentUser.name}</Text>
             <Text style={styles.userRole}>{currentUser.role}{currentUser.is_admin ? " · Admin" : ""}</Text>

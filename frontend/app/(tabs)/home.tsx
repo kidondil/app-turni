@@ -3,6 +3,9 @@ import { View, Text, StyleSheet, ScrollView, TouchableOpacity, RefreshControl, A
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useFocusEffect, useRouter } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
+import { Image } from "expo-image";
+import { LinearGradient } from "expo-linear-gradient";
+import { THEMES, usePersonalization } from "@/src/utils/personalization";
 import { useUser } from "@/src/context/UserContext";
 import { colors, shiftStyle, roleColor, SHIFT_TYPES } from "@/src/theme";
 import { apiErrorMessage, apiRequest } from "@/src/api";
@@ -48,6 +51,7 @@ const formatDateIt = (d: Date) => {
 
 export default function HomeScreen() {
   const { currentUser } = useUser();
+  const { settings, photo } = usePersonalization(currentUser?.id);
   const router = useRouter();
   const [todayShifts, setTodayShifts] = useState<Shift[]>([]);
   const [todayVolunteers, setTodayVolunteers] = useState<VolunteerAttendance[]>([]);
@@ -121,12 +125,18 @@ export default function HomeScreen() {
 
   return (
     <SafeAreaView style={styles.container} edges={["top"]}>
+      {settings.theme !== "classic" && (
+        <View style={StyleSheet.absoluteFill} pointerEvents="none">
+          <LinearGradient colors={THEMES[settings.theme].colors} start={{ x: 1, y: 0 }} end={{ x: 0, y: 1 }} style={StyleSheet.absoluteFill} />
+        </View>
+      )}
       <ScrollView
         contentContainerStyle={styles.scroll}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => { setRefreshing(true); load(); }} tintColor={colors.primary} />}
       >
         {/* Header */}
         <View style={styles.header}>
+          {photo && <Image source={{ uri: photo }} style={styles.profilePhoto} contentFit="cover" />}
           <View style={{ flex: 1 }}>
             <Text style={styles.greeting}>Ciao,</Text>
             <Text style={styles.userName}>{currentUser.name.split(" ")[0]}</Text>
@@ -252,6 +262,7 @@ export default function HomeScreen() {
 }
 
 const styles = StyleSheet.create({
+  profilePhoto: { width: 52, height: 52, borderRadius: 26, marginRight: 12 },
   container: { flex: 1, backgroundColor: "transparent" },
   loading: { flex: 1, alignItems: "center", justifyContent: "center", backgroundColor: "transparent" },
   scroll: { paddingHorizontal: 16, paddingBottom: 24 },
