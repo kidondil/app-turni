@@ -23,8 +23,14 @@ import server  # noqa: E402
 
 
 @pytest.fixture()
-def api():
+def api(monkeypatch):
     server.db = AsyncMongoMockClient()["app_turni_test"]
+    # mongomock does not support sessions. Exercise the exact exchange callback;
+    # MongoDB supplies transaction commit/rollback in production.
+    async def accept_with_mock(swap_id, confirmed):
+        await server.apply_swap_in_transaction(swap_id, confirmed, None)
+
+    monkeypatch.setattr(server, "accept_swap_atomically", accept_with_mock)
     with TestClient(server.app) as test_client:
         yield test_client
 
@@ -257,6 +263,7 @@ def test_complete_team_can_be_created_updated_and_deleted(api, users):
         "Soccorritore",
     }
     original_ids = {shift["role"]: shift["id"] for shift in created.json()}
+    return_shift = create_shift(api, autisti[2], "2038-12-01").json()
 
     pending_swap = api.post(
         "/api/swaps",
@@ -264,6 +271,7 @@ def test_complete_team_can_be_created_updated_and_deleted(api, users):
             "from_user_id": autisti[0]["id"],
             "to_user_id": autisti[2]["id"],
             "shift_id": original_ids["Autista"],
+            "return_shift_id": return_shift["id"],
         },
     )
     assert pending_swap.status_code == 200, pending_swap.text
@@ -554,13 +562,18 @@ def test_swap_into_secondary_role_requires_recipient_confirmation(api, users):
     medic = by_role(users, "Soccorritore")[0]
     backup = by_role(users, "Autista")[1]
     assert api.patch(f"/api/users/{backup['id']}", json={"secondary_roles": ["Soccorritore"]}).status_code == 200
+    assert api.patch(f"/api/users/{medic['id']}", json={"secondary_roles": ["Autista"]}).status_code == 200
     shift = create_shift(api, medic, "2062-06-03").json()
-    request = api.post("/api/swaps", json={
+    return_shift = create_shift(api, backup, "2062-06-06").json()
+    payload = {
         "from_user_id": medic["id"], "to_user_id": backup["id"], "shift_id": shift["id"],
-    })
+        "return_shift_id": return_shift["id"],
+    }
+    assert api.post("/api/swaps", json=payload).status_code == 409
+    request = api.post("/api/swaps/exchanges", json={**payload, "confirm_secondary_roles": True})
     assert request.status_code == 200, request.text
     assert request.json()["shift_role"] == "Soccorritore"
-    endpoint = f"/api/swaps/{request.json()['id']}?action=accept"
+    endpoint = f"/api/swaps/{request.json()['id']}/exchange?action=accept&confirm_return_shift_id={return_shift['id']}"
     member_headers = login_headers(api, backup, "1102")
     assert api.patch(endpoint, headers=member_headers).status_code == 409
     assert api.patch(f"{endpoint}&confirm_secondary_roles=true", headers=member_headers).status_code == 200
@@ -894,34 +907,97 @@ def test_swap_requires_ownership_and_valid_recipient(api, users):
     autisti = by_role(users, "Autista")
     capoturno = by_role(users, "Capoturno")[0]
     shift = create_shift(api, autisti[0], "2035-06-10", "Mattina").json()
+    return_shift = create_shift(api, autisti[1], "2035-06-13", "Pomeriggio").json()
+    other_shift = create_shift(api, autisti[2], "2035-06-16").json()
+    captain_shift = create_shift(api, capoturno, "2035-06-16").json()
+    payload = {"from_user_id": autisti[0]["id"], "to_user_id": autisti[1]["id"], "shift_id": shift["id"]}
+    assert api.post("/api/swaps", json=payload).status_code == 400
+    assert api.post("/api/swaps", json={**payload, "return_shift_id": other_shift["id"]}).status_code == 400
 
     not_owner = api.post(
         "/api/swaps",
-        json={"from_user_id": autisti[1]["id"], "to_user_id": autisti[0]["id"], "shift_id": shift["id"]},
+        json={"from_user_id": autisti[1]["id"], "to_user_id": autisti[0]["id"], "shift_id": shift["id"], "return_shift_id": shift["id"]},
     )
     assert not_owner.status_code == 403
 
     wrong_role = api.post(
         "/api/swaps",
-        json={"from_user_id": autisti[0]["id"], "to_user_id": capoturno["id"], "shift_id": shift["id"]},
+        json={**payload, "to_user_id": capoturno["id"], "return_shift_id": captain_shift["id"]},
     )
     assert wrong_role.status_code == 400
 
     request = api.post(
         "/api/swaps",
-        json={"from_user_id": autisti[0]["id"], "to_user_id": autisti[1]["id"], "shift_id": shift["id"]},
+        json={**payload, "return_shift_id": return_shift["id"]},
     )
     assert request.status_code == 200
     duplicate = api.post(
         "/api/swaps",
-        json={"from_user_id": autisti[0]["id"], "to_user_id": autisti[2]["id"], "shift_id": shift["id"]},
+        json={"from_user_id": autisti[2]["id"], "to_user_id": autisti[1]["id"], "shift_id": other_shift["id"], "return_shift_id": return_shift["id"]},
     )
     assert duplicate.status_code == 409
 
-    accepted = api.patch(f"/api/swaps/{request.json()['id']}", params={"action": "accept"})
+    endpoint = f"/api/swaps/{request.json()['id']}"
+    assert api.patch(endpoint, params={"action": "accept"}).status_code == 409
+    params = {"action": "accept", "confirm_return_shift_id": return_shift["id"]}
+    accepted = api.patch(endpoint, params=params)
     assert accepted.status_code == 200
     updated_shift = api.get("/api/shifts", params={"date_str": "2035-06-10"}).json()[0]
     assert updated_shift["user_id"] == autisti[1]["id"]
+    updated_return = api.get("/api/shifts", params={"date_str": return_shift["date"]}).json()[0]
+    assert (updated_return["id"], updated_return["user_id"], updated_return["shift_type"]) == (
+        return_shift["id"], autisti[0]["id"], "Pomeriggio",
+    )
+    assert api.patch(endpoint, params=params).status_code == 409
+
+
+def test_swap_conflict_leaves_both_assignments_unchanged(api, users):
+    first, second, *_ = by_role(users, "Autista")
+    outgoing = create_shift(api, first, "2035-09-10", "Notte").json()
+    incoming = create_shift(api, second, "2035-09-15", "Mattina").json()
+    assert create_shift(api, second, "2035-09-11", "Mattina").status_code == 200
+    response = api.post("/api/swaps", json={
+        "from_user_id": first["id"], "to_user_id": second["id"],
+        "shift_id": outgoing["id"], "return_shift_id": incoming["id"],
+    })
+    assert response.status_code == 200, response.text
+    result = api.patch(f"/api/swaps/{response.json()['id']}", params={
+        "action": "accept", "confirm_return_shift_id": incoming["id"],
+    })
+    assert result.status_code == 409, result.text
+    shifts = {shift["id"]: shift["user_id"] for shift in api.get("/api/shifts").json()}
+    assert shifts[outgoing["id"]] == first["id"]
+    assert shifts[incoming["id"]] == second["id"]
+    assert api.get("/api/swaps").json()[0]["status"] == "pending"
+
+
+def test_legacy_swap_cannot_transfer_one_shift(api, users):
+    first, second, *_ = by_role(users, "Autista")
+    shift = create_shift(api, first, "2035-09-10").json()
+    asyncio.run(server.db.swaps.insert_one({
+        "id": "legacy", "from_user_id": first["id"], "from_user_name": first["name"],
+        "to_user_id": second["id"], "to_user_name": second["name"], "shift_id": shift["id"],
+        "shift_date": shift["date"], "shift_type": shift["shift_type"], "status": "pending",
+        "created_at": server.now_iso(),
+    }))
+    assert api.patch("/api/swaps/legacy", params={"action": "accept"}).status_code == 409
+    assert api.get("/api/shifts", params={"date_str": shift["date"]}).json()[0]["user_id"] == first["id"]
+
+
+def test_removing_return_shift_invalidates_swap(api, users):
+    first, second, *_ = by_role(users, "Autista")
+    outgoing = create_shift(api, first, "2035-09-10").json()
+    incoming = create_shift(api, second, "2035-09-15").json()
+    response = api.post("/api/swaps/exchanges", json={
+        "from_user_id": first["id"], "to_user_id": second["id"],
+        "shift_id": outgoing["id"], "return_shift_id": incoming["id"],
+    })
+    assert response.status_code == 200, response.text
+    assert api.delete(f"/api/shifts/{incoming['id']}").status_code == 200
+    assert api.patch(f"/api/swaps/{response.json()['id']}/exchange", params={
+        "action": "accept", "confirm_return_shift_id": incoming["id"],
+    }).status_code == 404
+    assert api.get("/api/shifts").json()[0]["user_id"] == first["id"]
 
 
 def test_users_can_cancel_own_leave_and_swap_requests(api, users):
@@ -973,12 +1049,14 @@ def test_users_can_cancel_own_leave_and_swap_requests(api, users):
 
     shift = create_shift(api, autisti[1], "2039-11-10", "Mattina")
     assert shift.status_code == 200
+    return_shift = create_shift(api, autisti[2], "2039-11-13", "Pomeriggio").json()
     swap = api.post(
         "/api/swaps",
         json={
             "from_user_id": autisti[1]["id"],
             "to_user_id": autisti[2]["id"],
             "shift_id": shift.json()["id"],
+            "return_shift_id": return_shift["id"],
         },
         headers=owner_headers,
     )
