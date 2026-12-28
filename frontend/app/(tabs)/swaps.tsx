@@ -18,6 +18,10 @@ type Swap = {
   shift_date: string;
   shift_type: string;
   shift_role?: string;
+  return_shift_id?: string | null;
+  return_shift_date?: string | null;
+  return_shift_type?: string | null;
+  return_shift_role?: string | null;
   status: string;
   message?: string;
   created_at: string;
@@ -52,9 +56,11 @@ export default function SwapsScreen() {
     load();
   }, [load, currentUser, router]));
 
-  const respondSwap = async (id: string, action: "accept" | "reject", confirmed = false) => {
+  const respondSwap = async (id: string, action: "accept" | "reject", confirmed = false, returnId?: string) => {
     try {
-      await apiRequest(`/api/swaps/${id}?action=${action}&confirm_secondary_roles=${confirmed}`, { method: "PATCH" });
+      const returnParam = returnId ? `&confirm_return_shift_id=${encodeURIComponent(returnId)}` : "";
+      const path = action === "accept" ? `/api/swaps/${id}/exchange` : `/api/swaps/${id}`;
+      await apiRequest(`${path}?action=${action}&confirm_secondary_roles=${confirmed}${returnParam}`, { method: "PATCH" });
       Alert.alert("Successo", `Scambio ${action === "accept" ? "accettato" : "rifiutato"}`);
       load();
     } catch (e) {
@@ -63,13 +69,15 @@ export default function SwapsScreen() {
   };
 
   const acceptSwap = (swap: Swap) => {
-    if (!swap.shift_role || swap.shift_role === currentUser?.role) {
-      void respondSwap(swap.id, "accept");
-      return;
-    }
-    Alert.alert("Conferma ruolo aggiuntivo", `Per questo turno coprirai il ruolo ${swap.shift_role} anziché ${currentUser?.role}. Vuoi accettare?`, [
+    if (!swap.return_shift_id) return;
+    const returnId = swap.return_shift_id;
+    const secondary = !!swap.shift_role && swap.shift_role !== currentUser?.role;
+    const summary = `Tu prendi: ${swap.shift_type} del ${formatIsoDateIt(swap.shift_date)}${swap.shift_role ? ` · ${swap.shift_role}` : ""}.\n`
+      + `${swap.from_user_name} prende: ${swap.return_shift_type} del ${formatIsoDateIt(swap.return_shift_date)}${swap.return_shift_role ? ` · ${swap.return_shift_role}` : ""}.`
+      + (secondary ? "\nConfermi anche la copertura con un ruolo aggiuntivo?" : "");
+    Alert.alert("Conferma scambio", summary, [
       { text: "Annulla", style: "cancel" },
-      { text: "Conferma e accetta", onPress: () => void respondSwap(swap.id, "accept", true) },
+      { text: "Conferma e accetta", onPress: () => void respondSwap(swap.id, "accept", secondary, returnId) },
     ]);
   };
 
@@ -166,6 +174,16 @@ export default function SwapsScreen() {
                     <Text style={styles.swapPeople}>
                       {isIncoming ? `Da: ${s.from_user_name}` : `A: ${s.to_user_name}`}
                     </Text>
+                    {s.return_shift_id ? <>
+                      <Text style={styles.swapPeople}>
+                        {isIncoming ? "Tu prendi" : `${s.to_user_name} prende`}: {s.shift_type} del {formatIsoDateIt(s.shift_date)}
+                      </Text>
+                      <Text style={styles.swapDate}>
+                        {isIncoming ? `${s.from_user_name} prende` : "Tu prendi"}: {s.return_shift_type} del {formatIsoDateIt(s.return_shift_date)}{s.return_shift_role ? ` · ${s.return_shift_role}` : ""}
+                      </Text>
+                    </> : <Text style={styles.swapPeople}>
+                      {s.status === "pending" ? "Vecchia richiesta senza secondo turno: va creata di nuovo." : "Richiesta precedente con un solo turno."}
+                    </Text>}
                     {s.message && <Text style={styles.swapMessage}>“{s.message}”</Text>}
 
                     {isIncoming && s.status === "pending" && (
@@ -177,13 +195,13 @@ export default function SwapsScreen() {
                         >
                           <Text style={styles.rejectText}>Rifiuta</Text>
                         </TouchableOpacity>
-                        <TouchableOpacity
+                        {!!s.return_shift_id && <TouchableOpacity
                           style={styles.acceptBtn}
                           onPress={() => acceptSwap(s)}
                           testID={`accept-${s.id}`}
                         >
                           <Text style={styles.acceptText}>Accetta</Text>
-                        </TouchableOpacity>
+                        </TouchableOpacity>}
                       </View>
                     )}
                     {!isIncoming && s.status === "pending" && (

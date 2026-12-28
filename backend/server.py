@@ -3,6 +3,7 @@ from fastapi.responses import StreamingResponse
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
+from pymongo.errors import PyMongoError
 import httpx
 import os
 import io
@@ -235,6 +236,10 @@ class SwapRequest(BaseModel):
     shift_date: str
     shift_type: str
     shift_role: Optional[OperationalRole] = None
+    return_shift_id: Optional[str] = None
+    return_shift_date: Optional[str] = None
+    return_shift_type: Optional[str] = None
+    return_shift_role: Optional[OperationalRole] = None
     status: str  # pending/accepted/rejected/cancelled
     created_at: str
     message: Optional[str] = None
@@ -244,6 +249,8 @@ class SwapCreate(BaseModel):
     from_user_id: str
     to_user_id: str
     shift_id: str
+    return_shift_id: Optional[str] = None
+    confirm_secondary_roles: bool = False
     message: Optional[str] = None
 
 
@@ -719,6 +726,7 @@ async def validate_shift_assignment(
     role: Optional[str] = None,
     exclude_shift_id: Optional[str] = None,
     exclude_shift_ids: Optional[List[str]] = None,
+    session=None,
 ):
     """Reject assignments that break the one-person-per-group roster rules."""
     if user.get("role") not in OPERATIONAL_ROLES:
@@ -739,14 +747,14 @@ async def validate_shift_assignment(
         "role": role,
     }
     ignore_current(occupied_role_query)
-    if await db.shifts.find_one(occupied_role_query, {"_id": 0}):
+    if await db.shifts.find_one(occupied_role_query, {"_id": 0}, session=session):
         raise HTTPException(
             409,
             f"Il gruppo {role} è già assegnato al turno {shift_type} del {format_iso_date_it(date_str)}",
         )
     same_user_query = {"date": date_str, "shift_type": shift_type, "user_id": user["id"]}
     ignore_current(same_user_query)
-    if await db.shifts.find_one(same_user_query, {"_id": 0}):
+    if await db.shifts.find_one(same_user_query, {"_id": 0}, session=session):
         raise HTTPException(409, f"{user['name']} è già in questa squadra con un altro ruolo")
 
     leave = await db.leaves.find_one(
@@ -757,6 +765,7 @@ async def validate_shift_assignment(
             "end_date": {"$gte": date_str},
         },
         {"_id": 0},
+        session=session,
     )
     if leave:
         raise HTTPException(409, f"{user['name']} è in ferie il {format_iso_date_it(date_str)}")
@@ -769,7 +778,7 @@ async def validate_shift_assignment(
         "date": {"$in": previous_dates},
     }
     ignore_current(previous_night_query)
-    if await db.shifts.find_one(previous_night_query, {"_id": 0}):
+    if await db.shifts.find_one(previous_night_query, {"_id": 0}, session=session):
         raise HTTPException(409, f"{user['name']} è in smontante/riposo il {format_iso_date_it(date_str)}")
 
     if shift_type == SHIFT_NOTTE:
@@ -779,7 +788,7 @@ async def validate_shift_assignment(
             "date": {"$in": following_dates},
         }
         ignore_current(following_shift_query)
-        if await db.shifts.find_one(following_shift_query, {"_id": 0}):
+        if await db.shifts.find_one(following_shift_query, {"_id": 0}, session=session):
             raise HTTPException(
                 409,
                 f"{user['name']} ha già un turno nel giorno successivo alla notte",
@@ -1228,6 +1237,13 @@ async def delete_volunteer_attendance(
 
 
 # ===== SHIFTS =====
+def pending_swaps_for_shifts(shift_filter):
+    return {
+        "status": "pending",
+        "$or": [{"shift_id": shift_filter}, {"return_shift_id": shift_filter}],
+    }
+
+
 @api_router.get("/shifts", response_model=List[Shift])
 async def list_shifts(
     month: Optional[str] = None,
@@ -1336,10 +1352,7 @@ async def upsert_shift_team(
         await db.shifts.delete_many({"id": {"$in": removed_ids}})
     invalidated_swap_ids = list(dict.fromkeys([*removed_ids, *changed_shift_ids]))
     if invalidated_swap_ids:
-        await db.swaps.delete_many({
-            "shift_id": {"$in": invalidated_swap_ids},
-            "status": "pending",
-        })
+        await db.swaps.delete_many(pending_swaps_for_shifts({"$in": invalidated_swap_ids}))
 
     if changed_users:
         await create_notifications(
@@ -1382,10 +1395,7 @@ async def delete_shift_team(
 
     shift_ids = [shift["id"] for shift in team]
     await db.shifts.delete_many({"id": {"$in": shift_ids}})
-    await db.swaps.delete_many({
-        "shift_id": {"$in": shift_ids},
-        "status": "pending",
-    })
+    await db.swaps.delete_many(pending_swaps_for_shifts({"$in": shift_ids}))
     return {"ok": True, "deleted": len(shift_ids)}
 
 
@@ -1687,10 +1697,7 @@ async def import_shift_teams(
 
     invalidated_shift_ids = list(dict.fromkeys(invalidated_shift_ids))
     if invalidated_shift_ids:
-        await db.swaps.delete_many({
-            "shift_id": {"$in": invalidated_shift_ids},
-            "status": "pending",
-        })
+        await db.swaps.delete_many(pending_swaps_for_shifts({"$in": invalidated_shift_ids}))
 
     if payload.teams:
         all_users = await db.users.find({}, {"_id": 0, "id": 1}).to_list(500)
@@ -1787,7 +1794,7 @@ async def update_shift(
         or current["shift_type"] != payload.shift_type
         or current["role"] != role
     ):
-        await db.swaps.delete_many({"shift_id": shift_id, "status": "pending"})
+        await db.swaps.delete_many(pending_swaps_for_shifts(shift_id))
         await create_notification(
             user["id"],
             "Turno aggiornato",
@@ -1807,7 +1814,7 @@ async def delete_shift(shift_id: str, _: dict = Depends(require_admin)):
     result = await db.shifts.delete_one({"id": shift_id})
     if result.deleted_count == 0:
         raise HTTPException(404, "Turno non trovato")
-    await db.swaps.delete_many({"shift_id": shift_id, "status": "pending"})
+    await db.swaps.delete_many(pending_swaps_for_shifts(shift_id))
     return {"ok": True}
 
 
@@ -1981,7 +1988,7 @@ async def generate_shifts(req: GenerateRequest, _: dict = Depends(require_admin)
         await db.shifts.delete_many({"date": {"$regex": f"^{month_prefix}"}})
         if replaced_ids:
             await db.swaps.delete_many(
-                {"shift_id": {"$in": replaced_ids}, "status": "pending"}
+                pending_swaps_for_shifts({"$in": replaced_ids})
             )
     if created:
         await db.shifts.insert_many([s.copy() for s in created])
@@ -2028,11 +2035,14 @@ async def list_swaps(
 
 
 @api_router.post("/swaps", response_model=SwapRequest)
+@api_router.post("/swaps/exchanges", response_model=SwapRequest)
 async def create_swap(
     payload: SwapCreate,
     current_user: dict = Depends(get_current_user),
 ):
     ensure_self_or_admin(current_user, payload.from_user_id)
+    if not payload.return_shift_id:
+        raise HTTPException(400, "Uno scambio richiede due turni. Aggiorna l’app e seleziona anche il turno del collega.")
     from_user = await db.users.find_one({"id": payload.from_user_id}, {"_id": 0})
     to_user = await db.users.find_one({"id": payload.to_user_id}, {"_id": 0})
     shift = await db.shifts.find_one({"id": payload.shift_id}, {"_id": 0})
@@ -2043,13 +2053,18 @@ async def create_swap(
     if payload.from_user_id == payload.to_user_id:
         raise HTTPException(400, "Seleziona un collega diverso")
     if shift["user_id"] != payload.from_user_id:
-        raise HTTPException(403, "Puoi cedere soltanto un tuo turno")
+        raise HTTPException(403, "Puoi scambiare soltanto un tuo turno")
+    return_shift = await db.shifts.find_one({"id": payload.return_shift_id}, {"_id": 0})
+    if not return_shift or return_shift["user_id"] != payload.to_user_id:
+        raise HTTPException(400, "Seleziona un turno assegnato al collega")
     if shift["role"] not in allowed_shift_roles(to_user):
         raise HTTPException(400, f"{to_user['name']} non è abilitato come {shift['role']}")
-    if shift["date"] < today_italy().isoformat():
+    check_assignment_role(from_user, return_shift["role"], payload.confirm_secondary_roles)
+    if min(shift["date"], return_shift["date"]) < today_italy().isoformat():
         raise HTTPException(400, "Non puoi richiedere lo scambio di un turno passato")
+    pair = [shift["id"], return_shift["id"]]
     pending = await db.swaps.find_one(
-        {"shift_id": payload.shift_id, "status": "pending"},
+        pending_swaps_for_shifts({"$in": pair}),
         {"_id": 0},
     )
     if pending:
@@ -2065,6 +2080,11 @@ async def create_swap(
         "shift_date": shift["date"],
         "shift_type": shift["shift_type"],
         "shift_role": shift["role"],
+        "return_shift_id": return_shift["id"],
+        "return_shift_date": return_shift["date"],
+        "return_shift_type": return_shift["shift_type"],
+        "return_shift_role": return_shift["role"],
+        "confirmed_return_role": return_shift["role"] if payload.confirm_secondary_roles else None,
         "status": "pending",
         "created_at": now_iso(),
         "message": payload.message,
@@ -2073,18 +2093,77 @@ async def create_swap(
     await create_notification(
         payload.to_user_id,
         "Richiesta scambio turno",
-        f"{from_user['name']} ti chiede di scambiare il turno {shift['shift_type']} del {format_iso_date_it(shift['date'])}",
+        f"{from_user['name']} ti propone: tu prendi {shift['shift_type']} del {format_iso_date_it(shift['date'])}, "
+        f"{from_user['name']} prende {return_shift['shift_type']} del {format_iso_date_it(return_shift['date'])}.",
         "swap",
     )
     return SwapRequest(**swap)
 
 
+async def apply_swap_in_transaction(swap_id: str, confirmed: bool, session):
+    swap = await db.swaps.find_one({"id": swap_id, "status": "pending"}, {"_id": 0}, session=session)
+    if not swap:
+        raise HTTPException(409, "Scambio già elaborato o non più disponibile")
+    if not swap.get("return_shift_id"):
+        raise HTTPException(409, "La richiesta precedente contiene un solo turno. Annullala e creane una nuova.")
+    if swap["shift_id"] == swap["return_shift_id"] or swap["from_user_id"] == swap["to_user_id"]:
+        raise HTTPException(409, "Lo scambio deve coinvolgere due turni e due persone diverse")
+    assignments = []
+    for prefix, owner, recipient in (("", "from", "to"), ("return_", "to", "from")):
+        expected = {
+            "id": swap[f"{prefix}shift_id"],
+            "date": swap[f"{prefix}shift_date"],
+            "shift_type": swap[f"{prefix}shift_type"],
+            "role": swap[f"{prefix}shift_role"],
+            "user_id": swap[f"{owner}_user_id"],
+        }
+        if expected["date"] < today_italy().isoformat():
+            raise HTTPException(409, "Non puoi scambiare un turno passato")
+        if not await db.shifts.find_one(expected, {"_id": 0}, session=session):
+            raise HTTPException(409, "Uno dei turni è stato modificato: crea una nuova richiesta")
+        user = await db.users.find_one({"id": swap[f"{recipient}_user_id"]}, {"_id": 0}, session=session)
+        if not user:
+            raise HTTPException(404, "Utente non trovato")
+        role = expected["role"]
+        check_assignment_role(user, role, confirmed if not prefix else swap.get("confirmed_return_role") == role)
+        assignments.append((expected, user))
+
+    pair = [shift["id"] for shift, _ in assignments]
+    for shift, user in assignments:
+        await validate_shift_assignment(
+            date_str=shift["date"], shift_type=shift["shift_type"], user=user, role=shift["role"],
+            exclude_shift_ids=pair, session=session,
+        )
+    for shift, user in assignments:
+        result = await db.shifts.update_one(
+            shift, {"$set": {"user_id": user["id"], "user_name": user["name"]}}, session=session,
+        )
+        if not result.matched_count:
+            raise HTTPException(409, "Uno dei turni è stato modificato: crea una nuova richiesta")
+    result = await db.swaps.update_one(
+        {"id": swap_id, "status": "pending"}, {"$set": {"status": "accepted"}}, session=session,
+    )
+    if not result.matched_count:
+        raise HTTPException(409, "Scambio già elaborato")
+
+
+async def accept_swap_atomically(swap_id: str, confirmed: bool):
+    try:
+        async with await db.client.start_session() as session:
+            await session.with_transaction(lambda active: apply_swap_in_transaction(swap_id, confirmed, active))
+    except PyMongoError as exc:
+        logging.exception("Impossibile confermare lo scambio %s", swap_id)
+        raise HTTPException(503, "Non è stato possibile confermare lo scambio. Aggiorna la lista prima di riprovare.") from exc
+
+
 @api_router.patch("/swaps/{swap_id}")
+@api_router.patch("/swaps/{swap_id}/exchange")
 async def respond_swap(
     swap_id: str,
     action: str,
     current_user: dict = Depends(get_current_user),
     confirm_secondary_roles: bool = False,
+    confirm_return_shift_id: Optional[str] = None,
 ):
     if action not in ["accept", "reject", "cancel"]:
         raise HTTPException(400, "Azione non valida")
@@ -2097,10 +2176,12 @@ async def respond_swap(
     if action == "cancel":
         if current_user["id"] != swap["from_user_id"] and not current_user.get("is_admin"):
             raise HTTPException(403, "Solo il richiedente può annullare lo scambio")
-        await db.swaps.update_one(
-            {"id": swap_id},
+        result = await db.swaps.update_one(
+            {"id": swap_id, "status": "pending"},
             {"$set": {"status": "cancelled"}},
         )
+        if not result.matched_count:
+            raise HTTPException(409, "Scambio già elaborato")
         await create_notification(
             swap["to_user_id"],
             "Scambio annullato",
@@ -2120,43 +2201,17 @@ async def respond_swap(
         raise HTTPException(403, "Solo il destinatario può rispondere allo scambio")
 
     if action == "accept":
-        shift = await db.shifts.find_one({"id": swap["shift_id"]}, {"_id": 0})
-        if not shift:
-            raise HTTPException(404, "Il turno non esiste più")
-        if shift["user_id"] != swap["from_user_id"]:
-            raise HTTPException(409, "Il turno è stato modificato e non può più essere ceduto")
-
-        to_user = await db.users.find_one({"id": swap["to_user_id"]}, {"_id": 0})
-        from_user = await db.users.find_one({"id": swap["from_user_id"]}, {"_id": 0})
-        if not to_user or not from_user:
-            raise HTTPException(404, "Utente non trovato")
-        role = shift["role"]
-        if swap.get("shift_role", role) != role:
-            raise HTTPException(409, "Il ruolo del turno è cambiato: crea una nuova richiesta")
-        if role not in allowed_shift_roles(to_user):
-            raise HTTPException(409, "Il destinatario non è più abilitato per il ruolo di questo turno")
-        check_assignment_role(to_user, role, confirm_secondary_roles)
-
-        await validate_shift_assignment(
-            date_str=shift["date"],
-            shift_type=shift["shift_type"],
-            user=to_user,
-            role=role,
-            exclude_shift_id=shift["id"],
-        )
-        await db.shifts.update_one(
-            {"id": swap["shift_id"]},
-            {
-                "$set": {
-                    "user_id": to_user["id"],
-                    "user_name": to_user["name"],
-                    "role": role,
-                }
-            },
-        )
-
-    new_status = "accepted" if action == "accept" else "rejected"
-    await db.swaps.update_one({"id": swap_id}, {"$set": {"status": new_status}})
+        if not swap.get("return_shift_id"):
+            raise HTTPException(409, "La richiesta precedente contiene un solo turno. Annullala e creane una nuova.")
+        if confirm_return_shift_id != swap["return_shift_id"]:
+            raise HTTPException(409, "Aggiorna l’app per visualizzare e confermare entrambi i turni.")
+        await accept_swap_atomically(swap_id, confirm_secondary_roles)
+        new_status = "accepted"
+    else:
+        new_status = "rejected"
+        result = await db.swaps.update_one({"id": swap_id, "status": "pending"}, {"$set": {"status": new_status}})
+        if not result.matched_count:
+            raise HTTPException(409, "Scambio già elaborato")
 
     await create_notification(
         swap["from_user_id"],
@@ -2739,7 +2794,7 @@ async def delete_month(month: str, _: dict = Depends(require_admin)):
     result = await db.shifts.delete_many({"date": {"$regex": f"^{month}"}})
     await db.volunteer_attendances.delete_many({"date": {"$regex": f"^{month}"}})
     if shift_ids:
-        await db.swaps.delete_many({"shift_id": {"$in": shift_ids}, "status": "pending"})
+        await db.swaps.delete_many(pending_swaps_for_shifts({"$in": shift_ids}))
     return {"deleted": result.deleted_count}
 
 

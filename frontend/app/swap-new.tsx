@@ -6,7 +6,7 @@ import { Ionicons } from "@expo/vector-icons";
 import { useUser } from "@/src/context/UserContext";
 import { colors, shiftStyle } from "@/src/theme";
 import { apiErrorMessage, apiRequest } from "@/src/api";
-import { formatIsoDateIt } from "@/src/utils/dates";
+import { formatIsoDateIt, todayIsoLocal } from "@/src/utils/dates";
 import { canCoverRole } from "@/src/utils/roles";
 
 type Shift = { id: string; date: string; shift_type: string; user_id: string; user_name: string; role: string };
@@ -18,6 +18,10 @@ export default function SwapNewScreen() {
   const [myShifts, setMyShifts] = useState<Shift[]>([]);
   const [selectedShift, setSelectedShift] = useState<string | null>(params.shift_id || null);
   const [selectedColleague, setSelectedColleague] = useState<string | null>(null);
+  const [colleagueShifts, setColleagueShifts] = useState<Shift[]>([]);
+  const [selectedReturn, setSelectedReturn] = useState<string | null>(null);
+  const [loadingColleague, setLoadingColleague] = useState(false);
+  const [colleagueError, setColleagueError] = useState<string>();
   const [message, setMessage] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
@@ -26,7 +30,7 @@ export default function SwapNewScreen() {
     (async () => {
       try {
         const data = await apiRequest<Shift[]>(`/api/shifts?user_id=${currentUser.id}`);
-        const today = new Date().toISOString().slice(0, 10);
+        const today = todayIsoLocal();
         setMyShifts(data.filter((s) => s.date >= today));
       } catch (error) {
         Alert.alert("Errore", apiErrorMessage(error, "Impossibile caricare i turni"));
@@ -34,23 +38,47 @@ export default function SwapNewScreen() {
     })();
   }, [currentUser, router]);
 
+  useEffect(() => {
+    if (!selectedColleague) return;
+    let active = true;
+    setLoadingColleague(true);
+    setColleagueError(undefined);
+    void apiRequest<Shift[]>(`/api/shifts?user_id=${encodeURIComponent(selectedColleague)}`)
+      .then((data) => { if (active) setColleagueShifts(data.filter((s) => s.date >= todayIsoLocal())); })
+      .catch((error) => { if (active) setColleagueError(apiErrorMessage(error, "Impossibile caricare i turni del collega")); })
+      .finally(() => { if (active) setLoadingColleague(false); });
+    return () => { active = false; };
+  }, [selectedColleague]);
+
   const shift = myShifts.find((entry) => entry.id === selectedShift);
   const colleagues = shift ? users.filter((u) => u.id !== currentUser?.id && canCoverRole(u, shift.role)) : [];
+  const eligibleReturns = colleagueShifts.filter((s) => s.user_id === selectedColleague && !!currentUser && canCoverRole(currentUser, s.role));
+  const returnShift = eligibleReturns.find((s) => s.id === selectedReturn);
 
-  const submit = async () => {
-    if (!selectedShift || !selectedColleague || !currentUser) {
-      Alert.alert("Errore", "Seleziona turno e collega");
+  const submit = async (confirmed = false) => {
+    if (!shift || !selectedColleague || !returnShift || !currentUser || submitting) {
+      Alert.alert("Errore", "Seleziona entrambi i turni e il collega");
+      return;
+    }
+    if (returnShift.role !== currentUser.role && !confirmed) {
+      Alert.alert("Conferma ruolo aggiuntivo", `Per il turno ${returnShift.shift_type} del ${formatIsoDateIt(returnShift.date)} coprirai il ruolo ${returnShift.role}.`, [
+        { text: "Annulla", style: "cancel" },
+        { text: "Conferma e invia", onPress: () => void submit(true) },
+      ]);
       return;
     }
     setSubmitting(true);
     try {
-      await apiRequest("/api/swaps", {
+      // Older API deployments must never interpret this as a one-way transfer.
+      await apiRequest("/api/swaps/exchanges", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           from_user_id: currentUser.id,
           to_user_id: selectedColleague,
-          shift_id: selectedShift,
+          shift_id: shift.id,
+          return_shift_id: returnShift.id,
+          confirm_secondary_roles: confirmed,
           message,
         }),
       });
@@ -89,7 +117,7 @@ export default function SwapNewScreen() {
                 <TouchableOpacity
                   key={s.id}
                   style={[styles.shiftOption, { backgroundColor: ss.bg, borderColor: sel ? colors.secondary : ss.border, borderWidth: sel ? 2 : 1 }]}
-                  onPress={() => { setSelectedShift(s.id); setSelectedColleague(null); }}
+                  onPress={() => { setSelectedShift(s.id); setSelectedColleague(null); setSelectedReturn(null); setColleagueShifts([]); }}
                   testID={`shift-opt-${s.id}`}
                 >
                   <View style={{ flex: 1 }}>
@@ -110,7 +138,13 @@ export default function SwapNewScreen() {
                 <TouchableOpacity
                   key={c.id}
                   style={[styles.colleagueChip, sel && styles.colleagueChipActive]}
-                  onPress={() => setSelectedColleague(c.id)}
+                  onPress={() => {
+                    if (c.id !== selectedColleague) {
+                      setColleagueShifts([]);
+                      setSelectedReturn(null);
+                      setSelectedColleague(c.id);
+                    }
+                  }}
                   testID={`colleague-${c.id}`}
                 >
                   <Text style={[styles.colleagueText, sel && styles.colleagueTextActive]}>
@@ -120,6 +154,28 @@ export default function SwapNewScreen() {
               );
             })}
           </View>
+
+          {selectedColleague && <>
+            <Text style={[styles.label, { marginTop: 24 }]}>Il turno del collega che prenderai tu</Text>
+            {loadingColleague ? <Text style={styles.muted}>Caricamento…</Text> : colleagueError
+              ? <Text style={styles.muted}>{colleagueError}</Text>
+              : eligibleReturns.length === 0 ? <Text style={styles.muted}>Nessun turno disponibile per i tuoi ruoli.</Text>
+              : eligibleReturns.map((s) => {
+                const ss = shiftStyle(s.shift_type);
+                const selected = s.id === selectedReturn;
+                return (
+                  <TouchableOpacity key={s.id} accessibilityRole="button" accessibilityState={{ selected }}
+                    style={[styles.shiftOption, { backgroundColor: ss.bg, borderColor: selected ? colors.secondary : ss.border, borderWidth: selected ? 2 : 1 }]}
+                    onPress={() => setSelectedReturn(s.id)} testID={`return-shift-opt-${s.id}`}>
+                    <View style={{ flex: 1 }}>
+                      <Text style={[styles.shiftDate, { color: ss.text }]}>{formatIsoDateIt(s.date)}</Text>
+                      <Text style={[styles.shiftType, { color: ss.text }]}>{s.shift_type} · {ss.time} · {s.role}</Text>
+                    </View>
+                    {selected && <Ionicons name="checkmark-circle" size={22} color={ss.text} />}
+                  </TouchableOpacity>
+                );
+              })}
+          </>}
 
           <Text style={[styles.label, { marginTop: 24 }]}>Messaggio (opzionale)</Text>
           <TextInput
@@ -133,9 +189,9 @@ export default function SwapNewScreen() {
           />
 
           <TouchableOpacity
-            style={[styles.submitBtn, (!selectedShift || !selectedColleague || submitting) && styles.submitBtnDisabled]}
-            onPress={submit}
-            disabled={!selectedShift || !selectedColleague || submitting}
+            style={[styles.submitBtn, (!shift || !returnShift || submitting) && styles.submitBtnDisabled]}
+            onPress={() => void submit()}
+            disabled={!shift || !returnShift || submitting}
             testID="submit-swap"
           >
             <Text style={styles.submitText}>{submitting ? "Invio..." : "Invia richiesta"}</Text>
