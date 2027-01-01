@@ -5,11 +5,13 @@ export const AUTH_TOKEN_KEY = "auth_token";
 
 export class ApiError extends Error {
   status?: number;
+  detail?: unknown;
 
-  constructor(message: string, status?: number) {
+  constructor(message: string, status?: number, detail?: unknown) {
     super(message);
     this.name = "ApiError";
     this.status = status;
+    this.detail = detail;
   }
 }
 
@@ -17,6 +19,9 @@ const detailMessage = (payload: unknown, fallback: string) => {
   if (!payload || typeof payload !== "object") return fallback;
   const detail = (payload as { detail?: unknown }).detail;
   if (typeof detail === "string") return detail;
+  if (detail && typeof detail === "object" && "message" in detail && typeof detail.message === "string") {
+    return detail.message;
+  }
   if (Array.isArray(detail)) {
     const messages = detail
       .map((item) => (item && typeof item === "object" ? (item as { msg?: unknown }).msg : null))
@@ -44,7 +49,8 @@ export async function apiRequest<T>(path: string, init?: RequestInit): Promise<T
   const contentType = response.headers.get("content-type") || "";
   const payload = contentType.includes("application/json") ? await response.json() : await response.text();
   if (!response.ok) {
-    throw new ApiError(detailMessage(payload, `Operazione non riuscita (${response.status})`), response.status);
+    const detail = payload && typeof payload === "object" ? payload.detail : undefined;
+    throw new ApiError(detailMessage(payload, `Operazione non riuscita (${response.status})`), response.status, detail);
   }
   return payload as T;
 }
