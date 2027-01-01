@@ -13,7 +13,7 @@ import { useLocalSearchParams, useRouter } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
 import { useUser } from "@/src/context/UserContext";
 import { colors, roleColor, shiftStyle, SHIFT_TYPES, ShiftType } from "@/src/theme";
-import { apiErrorMessage, apiRequest } from "@/src/api";
+import { ApiError, apiErrorMessage, apiRequest } from "@/src/api";
 import { canCoverRole, OPERATIONAL_ROLES as ROLES, type OperationalRole as Role } from "@/src/utils/roles";
 
 type Shift = {
@@ -94,17 +94,18 @@ export default function ShiftNewScreen() {
     });
   };
 
-  const submit = async (confirmed = false) => {
+  const submit = async (confirmed = false, confirmedRecoveryIds: string[] = []) => {
     if (!complete) {
       Alert.alert("Squadra incompleta", "Seleziona una persona per ogni gruppo");
       return;
     }
     setSubmitting(true);
+    let recoveryWarning: { userId: string; message: string } | undefined;
     try {
       await apiRequest("/api/shift-teams", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ date, shift_type: shiftType, user_ids: selectedUsers, roles: ROLES, confirm_secondary_roles: confirmed }),
+        body: JSON.stringify({ date, shift_type: shiftType, user_ids: selectedUsers, roles: ROLES, confirm_secondary_roles: confirmed, confirm_recovery_user_ids: confirmedRecoveryIds }),
       });
       Alert.alert(
         "Squadra salvata",
@@ -112,9 +113,32 @@ export default function ShiftNewScreen() {
         [{ text: "OK", onPress: () => router.back() }],
       );
     } catch (error) {
-      Alert.alert("Errore", apiErrorMessage(error));
+      const detail = error instanceof ApiError ? error.detail : undefined;
+      if (
+        shiftType === "Pomeriggio"
+        && error instanceof ApiError && error.status === 409
+        && detail && typeof detail === "object"
+        && "code" in detail && detail.code === "night_recovery_confirmation_required"
+        && "user_id" in detail && typeof detail.user_id === "string"
+        && selectedUsers.includes(detail.user_id) && !confirmedRecoveryIds.includes(detail.user_id)
+      ) {
+        recoveryWarning = { userId: detail.user_id, message: error.message };
+      } else {
+        Alert.alert("Errore", apiErrorMessage(error));
+      }
     } finally {
       setSubmitting(false);
+    }
+    if (recoveryWarning) {
+      const { userId, message } = recoveryWarning;
+      Alert.alert(
+        "Attenzione: riposo dopo la notte",
+        `${message}.\n\nVerifica che il riposo e le condizioni di sicurezza siano rispettati. Confermi eccezionalmente l'assegnazione al pomeriggio?`,
+        [
+          { text: "Annulla", style: "cancel" },
+          { text: "Conferma assegnazione", onPress: () => void submit(confirmed, [...confirmedRecoveryIds, userId]) },
+        ],
+      );
     }
   };
 

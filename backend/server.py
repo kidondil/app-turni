@@ -176,6 +176,8 @@ class ShiftTeamUpsert(BaseModel):
     # Legacy clients send unordered IDs; new clients specify the role of each ID.
     roles: Optional[List[OperationalRole]] = Field(default=None, min_length=3, max_length=3)
     confirm_secondary_roles: bool = False
+    # Only the manual team endpoint may honor these individual confirmations.
+    confirm_recovery_user_ids: List[str] = Field(default_factory=list, max_length=3)
 
     @field_validator("date")
     @classmethod
@@ -727,6 +729,8 @@ async def validate_shift_assignment(
     exclude_shift_id: Optional[str] = None,
     exclude_shift_ids: Optional[List[str]] = None,
     session=None,
+    manual_afternoon_recovery: bool = False,
+    recovery_confirmed: bool = False,
 ):
     """Reject assignments that break the one-person-per-group roster rules."""
     if user.get("role") not in OPERATIONAL_ROLES:
@@ -779,7 +783,20 @@ async def validate_shift_assignment(
     }
     ignore_current(previous_night_query)
     if await db.shifts.find_one(previous_night_query, {"_id": 0}, session=session):
-        raise HTTPException(409, f"{user['name']} è in smontante/riposo il {format_iso_date_it(date_str)}")
+        message = f"{user['name']} è in smontante/riposo il {format_iso_date_it(date_str)}"
+        if not manual_afternoon_recovery or shift_type != SHIFT_POMERIGGIO:
+            raise HTTPException(409, message)
+        # Trasporti overlaps the afternoon shift (08:00–16:00 / 14:00–20:00).
+        transport_query = {"date": date_str, "shift_type": SHIFT_TRASPORTI, "user_id": user["id"]}
+        ignore_current(transport_query)
+        if await db.shifts.find_one(transport_query, {"_id": 0}, session=session):
+            raise HTTPException(409, f"{user['name']} ha già il turno Trasporti il {format_iso_date_it(date_str)}")
+        if not recovery_confirmed:
+            raise HTTPException(409, detail={
+                "code": "night_recovery_confirmation_required",
+                "message": message,
+                "user_id": user["id"],
+            })
 
     if shift_type == SHIFT_NOTTE:
         following_dates = [(assigned_date + timedelta(days=1)).isoformat()]
@@ -1306,6 +1323,11 @@ async def upsert_shift_team(
             user=user,
             role=role,
             exclude_shift_ids=current_ids,
+            manual_afternoon_recovery=True,
+            recovery_confirmed=(
+                user["id"] in payload.confirm_recovery_user_ids
+                or (role, user["id"]) in existing_assignments
+            ),
         )
 
     current_by_role = {}

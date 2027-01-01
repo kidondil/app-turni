@@ -335,6 +335,60 @@ def test_manual_assignment_respects_night_recovery(api, users):
     assert create_shift(api, autista, "2030-02-12", "Pomeriggio").status_code == 200
 
 
+def test_admin_can_confirm_afternoon_after_night_per_person(api, users):
+    autisti = by_role(users, "Autista")
+    capoturni = by_role(users, "Capoturno")
+    soccorritori = by_role(users, "Soccorritore")
+    autista, capoturno, soccorritore = autisti[0], capoturni[0], soccorritori[0]
+    day = "2030-01-01"
+    for member in (autista, capoturno):
+        assert create_shift(api, member, "2029-12-31", "Notte").status_code == 200
+    payload = {
+        "date": day, "shift_type": "Pomeriggio",
+        "user_ids": [autista["id"], capoturno["id"], soccorritore["id"]],
+    }
+    blocked = api.put("/api/shift-teams", json=payload)
+    assert blocked.status_code == 409
+    assert blocked.json()["detail"]["code"] == "night_recovery_confirmation_required"
+    assert blocked.json()["detail"]["user_id"] == autista["id"]
+    blocked = api.put("/api/shift-teams", json={
+        **payload, "confirm_recovery_user_ids": [autista["id"]],
+    })
+    assert blocked.status_code == 409
+    assert blocked.json()["detail"]["user_id"] == capoturno["id"]
+    assert api.get("/api/shifts", params={"date_str": day}).json() == []
+    confirmed = {**payload, "confirm_recovery_user_ids": [autista["id"], capoturno["id"]]}
+    member_headers = login_headers(api, autisti[1], "1102")
+    assert api.put("/api/shift-teams", json=confirmed, headers=member_headers).status_code == 403
+    for shift_type in ("Mattina", "Trasporti", "Notte"):
+        assert api.put("/api/shift-teams", json={**confirmed, "shift_type": shift_type}).status_code == 409
+    assert api.post("/api/shifts/import", json={"teams": [confirmed]}).status_code == 409
+    absent = soccorritori[2]
+    leave = api.post("/api/leaves", json={
+        "user_id": absent["id"], "start_date": day, "end_date": day,
+    })
+    assert leave.status_code == 200
+    assert api.patch(f"/api/leaves/{leave.json()['id']}", params={"action": "approve"}).status_code == 200
+    blocked_leave = api.put("/api/shift-teams", json={
+        **confirmed, "user_ids": [autista["id"], capoturno["id"], absent["id"]],
+        "confirm_recovery_user_ids": [autista["id"], capoturno["id"], absent["id"]],
+    })
+    assert blocked_leave.status_code == 409
+    assert "ferie" in blocked_leave.json()["detail"]
+    assert api.get("/api/shifts", params={"date_str": day}).json() == []
+    saved = api.put("/api/shift-teams", json=confirmed)
+    assert saved.status_code == 200, saved.text
+    assert len(saved.json()) == 3
+    assert len(api.get("/api/shifts", params={"date_str": "2029-12-31"}).json()) == 2
+    # Editing another member must not require confirming an unchanged assignment again.
+    updated = api.put("/api/shift-teams", json={
+        **payload, "user_ids": [autista["id"], capoturno["id"], soccorritori[1]["id"]],
+    })
+    assert updated.status_code == 200, updated.text
+    original_ids = {shift["role"]: shift["id"] for shift in saved.json()}
+    assert {shift["role"]: shift["id"] for shift in updated.json()} == original_ids
+
+
 def test_transport_team_and_hours(api, users):
     team = [
         by_role(users, "Autista")[0],
