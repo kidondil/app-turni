@@ -362,7 +362,6 @@ def test_admin_can_confirm_afternoon_after_night_per_person(api, users):
     assert api.put("/api/shift-teams", json=confirmed, headers=member_headers).status_code == 403
     for shift_type in ("Mattina", "Trasporti", "Notte"):
         assert api.put("/api/shift-teams", json={**confirmed, "shift_type": shift_type}).status_code == 409
-    assert api.post("/api/shifts/import", json={"teams": [confirmed]}).status_code == 409
     absent = soccorritori[2]
     leave = api.post("/api/leaves", json={
         "user_id": absent["id"], "start_date": day, "end_date": day,
@@ -506,6 +505,56 @@ def test_month_import_validates_before_writing(api, users):
     )
     assert invalid.status_code == 409
     assert api.get("/api/shifts", params={"date_str": "2032-08-02"}).json() == []
+
+
+def test_csv_import_allows_afternoon_after_night_only(api, users):
+    first = [by_role(users, role)[0]["id"] for role in ("Autista", "Capoturno", "Soccorritore")]
+    second = [by_role(users, role)[1]["id"] for role in ("Autista", "Capoturno", "Soccorritore")]
+    previous = {"date": "2032-12-31", "shift_type": "Notte", "user_ids": first}
+    afternoon = {"date": "2033-01-01", "shift_type": "Pomeriggio", "user_ids": first}
+    assert api.post("/api/shifts/import", json={"teams": [previous]}).status_code == 200
+    for other in ("Mattina", "Trasporti", "Notte"):
+        blocked = api.post("/api/shifts/import", json={"teams": [{**afternoon, "shift_type": other}]})
+        assert blocked.status_code == 409, blocked.text
+    result = api.post("/api/shifts/import", json={"teams": [afternoon]})
+    assert result.status_code == 200, result.text
+    assert len(api.get("/api/shifts", params={"date_str": afternoon["date"]}).json()) == 3
+    # A second import containing both night and recovery afternoon is valid,
+    # regardless of ordering; a duty overlapping the afternoon is not.
+    night = {"date": "2033-01-03", "shift_type": "Notte", "user_ids": second}
+    recovery = {"date": "2033-01-04", "shift_type": "Pomeriggio", "user_ids": second}
+    for teams in ([recovery, night], [night, recovery]):
+        result = api.post("/api/shifts/import", json={"teams": teams})
+        assert result.status_code == 200, result.text
+    overlap = {**recovery, "shift_type": "Trasporti"}
+    result = api.post("/api/shifts/import", json={"teams": [overlap]})
+    assert result.status_code == 409, result.text
+    assert len(api.get("/api/shifts", params={"date_str": recovery["date"]}).json()) == 3
+    # Validate in the opposite direction when the next-day duty is retained.
+    next_morning = {"date": "2033-01-06", "shift_type": "Mattina", "user_ids": second}
+    assert api.post("/api/shifts/import", json={"teams": [next_morning]}).status_code == 200
+    result = api.post("/api/shifts/import", json={"teams": [{**night, "date": "2033-01-05"}]})
+    assert result.status_code == 409, result.text
+
+
+def test_csv_import_extends_sickness_without_duplicates(api, users):
+    uid = by_role(users, "Capoturno")[0]["id"]
+    existing = {"user_id": uid, "start_date": "2033-01-01", "end_date": "2033-01-02", "absence_type": "Malattia"}
+    manual = api.post("/api/leaves", json=existing)
+    assert manual.status_code == 200, manual.text
+    extended = {**existing, "end_date": "2033-01-04"}
+    for _ in range(2):
+        result = api.post("/api/shifts/import", json={"absences": [extended]})
+        assert result.status_code == 200, result.text
+    leaves = api.get("/api/leaves", params={"user_id": uid}).json()
+    assert sorted((r["start_date"], r["end_date"]) for r in leaves) == [
+        ("2033-01-01", "2033-01-02"), ("2033-01-03", "2033-01-04"),
+    ]
+    assert any(r["id"] == manual.json()["id"] for r in leaves)
+    # A different absence type cannot silently overwrite a sickness.
+    result = api.post("/api/shifts/import", json={"absences": [{**extended, "absence_type": "Ferie"}]})
+    assert result.status_code == 409, result.text
+    assert len(api.get("/api/leaves", params={"user_id": uid}).json()) == 2
 
 
 def test_month_import_allows_authorized_secondary_roles(api, users):
