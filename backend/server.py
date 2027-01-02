@@ -1531,11 +1531,14 @@ async def import_shift_teams(
             and (
                 leave.get("absence_type") in replaced_absence_types
                 or (
-                    leave.get("user_id"),
-                    leave.get("start_date"),
-                    leave.get("end_date"),
-                    leave.get("absence_type"),
-                ) in absence_keys
+                    leave.get("absence_type") != "Malattia"
+                    and (
+                        leave.get("user_id"),
+                        leave.get("start_date"),
+                        leave.get("end_date"),
+                        leave.get("absence_type"),
+                    ) in absence_keys
+                )
             )
         )
     ]
@@ -1586,7 +1589,7 @@ async def import_shift_teams(
             if leave.get("user_id") == absence["user_id"]
             and leave.get("start_date", "") <= absence["end_date"]
             and leave.get("end_date", "") >= absence["start_date"]
-            and not (absence["absence_type"] == leave.get("absence_type", "Ferie") == "Ferie")
+            and absence["absence_type"] != leave.get("absence_type", "Ferie")
         ), None)
         if overlapping_leave:
             validation_errors.append(
@@ -1594,29 +1597,31 @@ async def import_shift_teams(
                 f"{format_iso_date_it(overlapping_leave['start_date'])} al "
                 f"{format_iso_date_it(overlapping_leave['end_date'])}"
             )
-    dates_by_user = defaultdict(set)
-    nights_by_user = defaultdict(set)
+    shifts_by_user_day = defaultdict(set)
     for shift in planned_shifts:
         user_id = shift.get("user_id")
         shift_date = shift.get("date")
         if not user_id or not shift_date:
             continue
-        dates_by_user[user_id].add(shift_date)
-        if shift.get("shift_type") == SHIFT_NOTTE:
-            nights_by_user[user_id].add(shift_date)
+        shifts_by_user_day[user_id, shift_date].add(shift.get("shift_type"))
 
     for assignment in imported_assignments:
         assigned_date = date.fromisoformat(assignment["date"])
         user_id = assignment["user_id"]
-        previous_nights = {(assigned_date - timedelta(days=1)).isoformat()}
-        if nights_by_user[user_id].intersection(previous_nights):
-            validation_errors.append(
-                f"{assignment['user_name']} è in smontante/riposo il "
-                f"{format_iso_date_it(assignment['date'])}"
-            )
+        previous_day = (assigned_date - timedelta(days=1)).isoformat()
+        today_shifts = shifts_by_user_day[user_id, assignment["date"]]
+        # An admin's explicit CSV roster can include the same limited
+        # afternoon-after-night exception as the manual team editor.
+        # Check the final roster, including shifts retained outside this import.
+        if SHIFT_NOTTE in shifts_by_user_day[user_id, previous_day]:
+            if today_shifts != {SHIFT_POMERIGGIO}:
+                validation_errors.append(
+                    f"{assignment['user_name']} è in smontante/riposo il "
+                    f"{format_iso_date_it(assignment['date'])}"
+                )
         if assignment["shift_type"] == SHIFT_NOTTE:
-            following_dates = {(assigned_date + timedelta(days=1)).isoformat()}
-            if dates_by_user[user_id].intersection(following_dates):
+            following_day = (assigned_date + timedelta(days=1)).isoformat()
+            if shifts_by_user_day[user_id, following_day] - {SHIFT_POMERIGGIO}:
                 validation_errors.append(
                     f"{assignment['user_name']} ha un turno nel giorno successivo alla notte "
                     f"del {format_iso_date_it(assignment['date'])}"
@@ -1629,6 +1634,42 @@ async def import_shift_teams(
         if remaining > 0:
             preview += f"; e altri {remaining} errori"
         raise HTTPException(409, f"Importazione non eseguita: {preview}")
+
+    # Same-type sickness already recorded is not an error: preserve the
+    # original records (and their provenance), inserting only uncovered days.
+    # This also makes overlapping re-imports idempotent.
+    absences_to_write = []
+    for absence in imported_absences:
+        if absence["absence_type"] != "Malattia":
+            absences_to_write.append(absence)
+            continue
+        start = date.fromisoformat(absence["start_date"])
+        end = date.fromisoformat(absence["end_date"])
+        covered = set()
+        for leave in approved_leaves:
+            if (
+                leave["user_id"] == absence["user_id"]
+                and leave.get("absence_type") == "Malattia"
+                and leave["start_date"] <= absence["end_date"]
+                and leave["end_date"] >= absence["start_date"]
+            ):
+                first = max(start, date.fromisoformat(leave["start_date"]))
+                last = min(end, date.fromisoformat(leave["end_date"]))
+                covered.update(first + timedelta(days=i) for i in range((last - first).days + 1))
+        cursor = start
+        while cursor <= end:
+            if cursor in covered:
+                cursor += timedelta(days=1)
+                continue
+            first = cursor
+            while cursor <= end and cursor not in covered:
+                cursor += timedelta(days=1)
+            absences_to_write.append({
+                **absence,
+                "id": str(uuid.uuid4()),
+                "start_date": first.isoformat(),
+                "end_date": (cursor - timedelta(days=1)).isoformat(),
+            })
 
     invalidated_shift_ids = []
     if payload.replace_month:
@@ -1696,7 +1737,7 @@ async def import_shift_teams(
             invalidated_shift_ids.extend(removed_ids)
             await db.shifts.delete_many({"id": {"$in": removed_ids}})
 
-    for absence in imported_absences:
+    for absence in absences_to_write:
         absence_query = {
             "source": "shift_import",
             "import_month": month_prefix,
